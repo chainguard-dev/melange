@@ -35,6 +35,7 @@ import (
 
 	"chainguard.dev/apko/pkg/apk/apk"
 	"chainguard.dev/apko/pkg/apk/expandapk"
+	apkofs "chainguard.dev/apko/pkg/apk/fs"
 	"github.com/chainguard-dev/clog/slogtest"
 	"github.com/google/go-cmp/cmp"
 	"gopkg.in/ini.v1"
@@ -230,6 +231,36 @@ func TestPerlSca(t *testing.T) {
 
 	want := config.Dependencies{Runtime: []string{"perl~5"}}
 
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Analyze(): (-want, +got):\n%s", diff)
+	}
+}
+
+type perlMemHandle struct {
+	testHandle
+	fsys SCAFS
+}
+
+func (h *perlMemHandle) FilesystemForRelative(string) (SCAFS, error) { return h.fsys, nil }
+func (h *perlMemHandle) Filesystem() (SCAFS, error)                  { return h.fsys, nil }
+
+func TestPerlScaNonUsrMerge(t *testing.T) {
+	ctx := slogtest.Context(t)
+
+	mfs := apkofs.NewMemFS()
+	if err := mfs.MkdirAll("lib/perl5/vendor_perl", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := mfs.WriteFile("lib/perl5/vendor_perl/JSON.pm", []byte("package JSON;\n1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := config.Dependencies{}
+	if err := Analyze(ctx, &perlMemHandle{testHandle{cfg: &config.Configuration{}}, mfs}, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	want := config.Dependencies{Runtime: []string{"perl~5"}}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Analyze(): (-want, +got):\n%s", diff)
 	}

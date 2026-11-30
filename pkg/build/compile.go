@@ -57,6 +57,7 @@ func WithDependenciesOnly() CompileOption {
 
 func (t *Test) Compile(ctx context.Context) error {
 	cfg := t.Configuration
+	fullVersion := cfg.Package.FullVersion()
 
 	// TODO: Make this parameter go away when we revisit subtitutions.
 	flavor := "gnu"
@@ -105,8 +106,8 @@ func (t *Test) Compile(ctx context.Context) error {
 
 		te := &cfg.Subpackages[i].Test.Environment.Contents
 
-		// Append the subpackage that we're testing to be installed.
-		te.Packages = append(te.Packages, sp.Name)
+		// Install the exact subpackage under test.
+		te.Packages = append(te.Packages, sp.Name+"="+fullVersion)
 
 		if err := test.CompilePipelines(ctx, sm, sp.Test.Pipeline); err != nil {
 			return fmt.Errorf("compiling subpackage %q tests: %w", sp.Name, err)
@@ -128,11 +129,11 @@ func (t *Test) Compile(ctx context.Context) error {
 
 		te := &t.Configuration.Test.Environment.Contents
 
-		// Append the main test package to be installed unless explicitly specified by the command line.
+		// Use the configured version unless a package was explicitly selected.
 		if t.Package != "" {
 			te.Packages = append(te.Packages, t.Package)
 		} else {
-			te.Packages = append(te.Packages, t.Configuration.Package.Name)
+			te.Packages = append(te.Packages, cfg.Package.Name+"="+fullVersion)
 		}
 
 		if err := test.CompilePipelines(ctx, sm, cfg.Test.Pipeline); err != nil {

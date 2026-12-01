@@ -60,11 +60,10 @@ checks:
       restores git checkouts from the companion, refuses tampered ones, and
       builds with --strict-sources-from-cache=git-checkout on an empty and
       on the intact cache, and are rebuilt from their companions with
-      --strict-sources-from-cache=git-checkout. gnu-hello (a fetch) runs
-      e2e-tests/source-package-fetch-restore-test, which builds with
-      --strict-sources-from-cache=fetch on an empty, an intact and a
-      byte-swapped cache without wget, and is rebuilt from its companion with
-      --strict-sources-from-cache=fetch, failing when that rebuild fails. The
+      --strict-sources-from-cache=git-checkout. gnu-hello.yaml (a fetch) runs
+      e2e-tests/source-package-fetch-restore-test, strict fetch builds on an
+      empty, an intact and a byte-swapped cache, and is rebuilt from its
+      companion with --strict-sources-from-cache=fetch. The
       builds fetch their sources upstream, trusting the guest's egress CA
       through MELANGE_EXTRA_CA_CERTS, which melange build and melange rebuild
       both read.

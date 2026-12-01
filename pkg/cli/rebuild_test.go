@@ -115,19 +115,28 @@ func TestRebuildOptions_StrictSourcesFromCache(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	for _, tt := range []struct {
-		value   string
+		values  []string // one --strict-sources-from-cache each
 		want    []string
 		wantErr string
 	}{
-		{value: "git-checkout", want: []string{"git-checkout"}},
-		{value: "Git-Checkout", wantErr: `unknown step kind "Git-Checkout"`},
+		{values: []string{"git-checkout"}, want: []string{"git-checkout"}},
+		{values: []string{"fetch"}, want: []string{"fetch"}},
+		{values: []string{"git-checkout,fetch"}, want: []string{"fetch", "git-checkout"}},
+		{values: []string{"fetch", "git-checkout", "fetch"}, want: []string{"fetch", "git-checkout"}},
+		{values: []string{"Git-Checkout"}, wantErr: `unknown step kind "Git-Checkout"`},
+		{values: []string{"Fetch"}, wantErr: `unknown step kind "Fetch"; accepted: git-checkout, fetch`},
+		{values: []string{"bogus"}, wantErr: `unknown step kind "bogus"; accepted: git-checkout, fetch`},
 	} {
-		flags, _, err := ParseRebuildFlags([]string{"--runner=bubblewrap", "--source-package=" + companion, "--strict-sources-from-cache=" + tt.value})
+		args := []string{"--runner=bubblewrap", "--source-package=" + companion}
+		for _, v := range tt.values {
+			args = append(args, "--strict-sources-from-cache="+v)
+		}
+		flags, _, err := ParseRebuildFlags(args)
 		require.NoError(t, err)
 		flags.workDir = t.TempDir()
 
 		opts, err := flags.rebuildOptions(ctx, pkginfo, cfg, &spdx.Package{}, cfgpurl, []byte{})
-		require.NoError(t, err, tt.value)
+		require.NoError(t, err, tt.values)
 
 		b := &build.Build{}
 		var applyErr error

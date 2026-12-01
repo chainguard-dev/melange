@@ -19,6 +19,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,6 +46,10 @@ func TestStrictStep(t *testing.T) {
 	require.Equal(t, "git-checkout", strictStep([]string{"git-checkout"}, "git-checkout"))
 	require.Empty(t, strictStep(nil, "git-checkout"))
 	require.Empty(t, strictStep([]string{"git-checkout"}, "fetch"))
+	require.Equal(t, "fetch", strictStep([]string{"fetch"}, "fetch"))
+	require.Equal(t, "fetch", strictStep([]string{"fetch", "git-checkout"}, "Fetch"))
+	require.Equal(t, "git-checkout", strictStep([]string{"fetch", "git-checkout"}, "git-checkout"))
+	require.Empty(t, strictStep([]string{"fetch"}, "git-checkout"))
 }
 
 // sourcesFromCacheConfig has a source step in each place a command runs one:
@@ -155,10 +160,83 @@ func TestStrictSourcesFromCacheCompile(t *testing.T) {
 		runs, _ := sourceStepRuns(cfg.Pipeline)
 		require.Contains(t, runs[0], "pipeline-dir", "the build pipelines are not run by a test")
 	})
+	gitOnly, fetchOnly := []string{"git-checkout"}, []string{"fetch"}
+	// fetchStep is a configuration with one fetch step, spelled uses, whose
+	// children are pipeline: either none, or a compiled configuration's.
+	fetchStep := func(uses, pipeline string) string {
+		return "package:\n  name: h\n  version: \"1\"\n  epoch: 0\npipeline:\n  - uses: " + uses + "\n    with:\n      uri: https://example.com/x.tar.gz\n      expected-sha256: " + sourcesFromCacheSum256 + "\n" + pipeline
+	}
+	const inlineCopy = "    pipeline:\n      - runs: echo old inline script\n"
 	t.Run("a fetch step keeps the definition it would have without the flag", func(t *testing.T) {
-		cfg := parse(t, "package:\n  name: h\n  version: \"1\"\n  epoch: 0\npipeline:\n  - uses: fetch\n    with:\n      uri: https://example.com/x\n      expected-sha256: "+sourcesFromCacheSum256+"\n")
-		require.NoError(t, (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: strictSourceKinds}).Compile(t.Context()))
+		for name, children := range map[string]string{"pipeline dir": "", "compiled inline copy": inlineCopy} {
+			plain, strict := parse(t, fetchStep("fetch", children)), parse(t, fetchStep("fetch", children))
+			require.NoError(t, (&Build{Configuration: plain, PipelineDirs: []string{dir}}).Compile(t.Context()), name)
+			require.NoError(t, (&Build{Configuration: strict, PipelineDirs: []string{dir}, StrictSourcesFromCache: gitOnly}).Compile(t.Context()), name)
+			require.Equal(t, plain.Pipeline, strict.Pipeline, name)
+			require.Equal(t, plain.Environment, strict.Environment, name)
+		}
+		cfg := parse(t, fetchStep("fetch", ""))
+		require.NoError(t, (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: gitOnly}).Compile(t.Context()))
 		require.Contains(t, cfg.Pipeline[0].Pipeline[0].Runs, "pipeline-dir fetch")
+		cfg = parse(t, fetchStep("fetch", inlineCopy))
+		require.NoError(t, (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: gitOnly}).Compile(t.Context()))
+		require.Contains(t, cfg.Pipeline[0].Pipeline[0].Runs, "old inline script")
+		cfg = parse(t, fetchStep("./fetch", ""))
+		require.NoError(t, (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: gitOnly}).Compile(t.Context()))
+	})
+	t.Run("with fetch enabled a fetch step takes the embedded definition", func(t *testing.T) {
+		for name, children := range map[string]string{"pipeline dir": "", "compiled inline copy": inlineCopy} {
+			cfg := parse(t, fetchStep("fetch", children))
+			require.NoError(t, (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: fetchOnly}).Compile(t.Context()), name)
+			forced(t, cfg.Pipeline, 1)
+		}
+		cfg := parse(t, fetchStep("fetch", "")+"test:\n  pipeline:\n    - uses: fetch\n      with:\n        uri: https://example.com/x.tar.gz\n        expected-sha256: "+sourcesFromCacheSum256+"\n")
+		require.NoError(t, (&Test{Configuration: *cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: fetchOnly}).Compile(t.Context()))
+		forced(t, cfg.Test.Pipeline, 1)
+	})
+	t.Run("each kind takes the embedded definition only when it is enabled", func(t *testing.T) {
+		const both = "package:\n  name: h\n  version: \"1\"\n  epoch: 0\npipeline:\n" +
+			"  - uses: git-checkout\n    with:\n      repository: https://example.com/x\n" +
+			"  - uses: fetch\n    with:\n      uri: https://example.com/x.tar.gz\n      expected-sha256: " + sourcesFromCacheSum256 + "\n"
+		for _, tt := range []struct {
+			kinds          []string
+			gitIn, fetchIn bool // whether that step takes the embedded definition
+		}{
+			{gitOnly, true, false},
+			{fetchOnly, false, true},
+			{[]string{"fetch", "git-checkout"}, true, true},
+		} {
+			cfg := parse(t, both)
+			require.NoError(t, (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: tt.kinds}).Compile(t.Context()), "%v", tt.kinds)
+			for i, embedded := range []bool{tt.gitIn, tt.fetchIn} {
+				r := cfg.Pipeline[i].Pipeline[0].Runs
+				if embedded {
+					require.Contains(t, r, "MELANGE_SOURCE_RESTORE", "kinds %v step %d", tt.kinds, i)
+					require.NotContains(t, r, "pipeline-dir", "kinds %v step %d", tt.kinds, i)
+				} else {
+					require.Contains(t, r, "pipeline-dir", "kinds %v step %d", tt.kinds, i)
+				}
+			}
+		}
+	})
+	t.Run("with fetch enabled a fetch step must be spelled exactly", func(t *testing.T) {
+		for _, uses := range []string{"./fetch", ".//fetch", "Fetch", "FETCH", "fe\u200btch"} {
+			cfg := parse(t, fetchStep(uses, ""))
+			err := (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: fetchOnly}).Compile(t.Context())
+			require.ErrorContains(t, err, "spell it fetch", uses)
+		}
+	})
+	t.Run("with fetch enabled a fetch step with children other than the compiled shape is refused", func(t *testing.T) {
+		for name, children := range map[string]string{
+			"two steps":      "      - runs: a\n      - runs: b\n",
+			"a nested uses":  "      - uses: wrap\n",
+			"a nested group": "      - runs: a\n        pipeline:\n          - runs: b\n",
+			"no script":      "      - name: only a name\n",
+		} {
+			cfg := parse(t, fetchStep("fetch", "    pipeline:\n"+children))
+			err := (&Build{Configuration: cfg, PipelineDirs: []string{dir}, StrictSourcesFromCache: fetchOnly}).Compile(t.Context())
+			require.ErrorContains(t, err, "compiled shape", name)
+		}
 	})
 	t.Run("without the flag nothing changes", func(t *testing.T) {
 		cfg := parse(t, sourcesFromCacheConfig("  - uses: wrap\n"))
@@ -319,6 +397,10 @@ pipeline:
   - uses: fetch
     environment:
       MELANGE_SOURCE_RESTORE: "1"
+    pipeline:
+      - runs: "true"
+        environment:
+          MELANGE_SOURCE_STRICT: "0"
   - runs: "true"
   - uses: fetch
 `
@@ -327,7 +409,8 @@ pipeline:
 		gitStep = iota // the step, then the steps nested in it
 		gitNested
 		gitGrandchild
-		fetchWithEnv
+		fetchWithEnv // the step, then the step nested in it
+		fetchNested
 		plain
 		fetchBare
 	)
@@ -354,7 +437,7 @@ pipeline:
 			cfg, err := config.ParseConfiguration(t.Context(), cfgPath, config.WithEnvFilesForParsing(envFiles))
 			require.NoError(t, err)
 
-			for _, kinds := range [][]string{nil, {"git-checkout"}} {
+			for _, kinds := range [][]string{nil, {"git-checkout"}, {"fetch"}, {"fetch", "git-checkout"}} {
 				for _, mk := range []func(container.Runner) *pipelineRunner{
 					func(r container.Runner) *pipelineRunner {
 						return (&Build{Runner: r, StrictSourcesFromCache: kinds}).newPipelineRunner(&container.Config{Environment: cfg.Environment.Environment})
@@ -371,14 +454,19 @@ pipeline:
 						gotStrict = append(gotStrict, env[sourceStrictEnv])
 					}
 
-					want, wantStrict := make([]string, 6), make([]string, 6)
+					want, wantStrict := make([]string, 7), make([]string, 7)
 					want[gitStep], want[gitNested], want[gitGrandchild] = "1", "", "1"
-					want[fetchWithEnv], want[plain], want[fetchBare] = "1", tt.pod, tt.pod
+					want[fetchWithEnv], want[fetchNested], want[plain], want[fetchBare] = "1", "1", tt.pod, tt.pod
 					wantStrict[gitStep], wantStrict[gitNested], wantStrict[gitGrandchild] = "", "0", "0"
-					wantStrict[fetchWithEnv], wantStrict[plain], wantStrict[fetchBare] = tt.strict, tt.strict, tt.strict
-					if kinds != nil {
-						for _, i := range []int{gitStep, gitNested, gitGrandchild} {
-							want[i], wantStrict[i] = "1", "1"
+					wantStrict[fetchWithEnv], wantStrict[fetchNested], wantStrict[plain], wantStrict[fetchBare] = tt.strict, "0", tt.strict, tt.strict
+					for kind, steps := range map[string][]int{
+						"git-checkout": {gitStep, gitNested, gitGrandchild},
+						"fetch":        {fetchWithEnv, fetchNested, fetchBare},
+					} {
+						if slices.Contains(kinds, kind) {
+							for _, i := range steps {
+								want[i], wantStrict[i] = "1", "1"
+							}
 						}
 					}
 					require.Equal(t, want, got, "kinds %v", kinds)

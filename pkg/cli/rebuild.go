@@ -37,7 +37,7 @@ func addRebuildFlags(fs *pflag.FlagSet, flags *RebuildFlags) {
 	fs.StringVar(&flags.OutDir, "out-dir", "./rebuilt-packages/", "directory where packages will be output")
 	fs.StringVar(&flags.SourceDir, "source-dir", "", "directory where source code is located")
 	fs.StringVar(&flags.SourcePackage, "source-package", "", "the <origin>-source APK of the build to rebuild from: its overlay becomes --source-dir and its upstream artifacts the cache, after it is verified against the .source.sha256 the package carries")
-	fs.StringSliceVar(&flags.StrictSourcesFromCache, "strict-sources-from-cache", nil, "step kinds (git-checkout) whose sources are taken only from the cache that --source-package provides (the flag needs --source-package); the rebuild fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)")
+	fs.StringSliceVar(&flags.StrictSourcesFromCache, "strict-sources-from-cache", nil, "step kinds (git-checkout, fetch) whose sources are taken only from the cache that --source-package provides (the flag needs --source-package); the rebuild fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)")
 	fs.StringVar(&flags.SigningKey, "signing-key", "", "path to the signing key to use for signing the rebuilt packages")
 }
 

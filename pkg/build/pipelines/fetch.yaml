@@ -83,7 +83,15 @@ pipeline:
       # the URI, spliced into the script once
       uri_in='${{inputs.uri}}'
       bn=$(basename "$uri_in")
+      # the URI as recorded and as shown in messages: no userinfo, query or fragment
+      uri=$(printf '%s\n' "$uri_in" | sed -e 's|://[^/?#]*@|://|' -e 's|[?#].*$||')
 
+      if [ -n "${MELANGE_SOURCE_STRICT:-}" ] && [ -n "${{inputs.expected-none}}" ] && { [ -n "${{inputs.expected-sha256}}" ] || [ -n "${{inputs.expected-sha512}}" ]; }; then
+        printf -- '--strict-sources-from-cache: refusing to fetch %s: expected-none cannot be combined with expected-sha256 or expected-sha512\n' "$uri"
+        exit 1
+      fi
+
+      bad=""
       if [ -n "${{inputs.expected-sha256}}" ]; then
         fn="/var/cache/melange/sha256:${{inputs.expected-sha256}}"
         if [ -f $fn ]; then
@@ -105,7 +113,6 @@ pipeline:
         # bytes, so only a build that asked to restore from a companion --
         # whose cache the pin in the binary package has verified -- looks;
         # an ordinary build with a cache it did not vet fetches as before.
-        uri=$(printf '%s\n' "$uri_in" | sed -e 's|://[^/?#]*@|://|' -e 's|[?#].*$||')
         for u in /var/cache/melange/sha256:*.uri; do
           [ -f "$u" ] || continue
           [ "$(head -n 1 "$u")" = "$uri" ] || continue
@@ -115,7 +122,25 @@ pipeline:
             cp "$fn" "$bn"
             break
           fi
+          [ ! -f "$fn" ] || bad="$fn"
         done
+      fi
+
+      # Under --strict-sources-from-cache every source must come from the
+      # cache, so a miss stops here instead of reaching the network.
+      if [ ! -f $bn ] && [ -n "${MELANGE_SOURCE_STRICT:-}" ]; then
+        if [ -n "${{inputs.expected-sha256}}" ]; then
+          need="sha256:${{inputs.expected-sha256}}"
+        elif [ -n "${{inputs.expected-sha512}}" ]; then
+          need="sha512:${{inputs.expected-sha512}}"
+        elif [ -n "$bad" ]; then
+          printf -- '--strict-sources-from-cache: refusing to fetch %s: the recorded artifact %s does not match its name\n' "$uri" "$(basename "$bad")"
+          exit 1
+        else
+          need="sha256:*.uri record for it"
+        fi
+        printf -- '--strict-sources-from-cache: refusing to fetch %s: the cache has no %s\n' "$uri" "$need"
+        exit 1
       fi
 
       if [ ! -f $bn ]; then

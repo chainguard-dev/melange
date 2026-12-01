@@ -1,0 +1,89 @@
+#!/bin/sh
+# Exercise --strict-sources-from-cache=fetch against a -source companion's
+# upstream directory used as --cache-dir: an empty cache must be refused
+# before wget runs, the intact one must build without wget, and a cache whose
+# artifact bytes were swapped must fail on the checksum.
+#
+# usage: source-package-fetch-restore-test <config.yaml> <companion.apk>
+#
+# MELANGE names the melange binary, ARGS any extra build arguments.
+set -u
+
+MELANGE=${MELANGE:-melange}
+ARGS=${ARGS:-""}
+cfg=$1
+companion=$2
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() { echo "FAIL: $*"; exit 1; }
+
+# The companion is an APK: concatenated gzip streams of one tar.
+mkdir "$work/companion"
+tar -xzf "$companion" -C "$work/companion" 2>/dev/null ||
+    fail "unpacking $companion"
+upstream=$(find "$work/companion/usr/src" -mindepth 2 -maxdepth 2 -type d -name upstream)
+[ -n "$upstream" ] || fail "$companion has no upstream directory"
+root=$(dirname "$upstream")
+compiled="$root/$(basename "$root").yaml"
+[ -f "$compiled" ] || fail "$companion carries no compiled configuration"
+
+# strict_build <config> <name>: build taking sources only from $work/<name>,
+# logging to $work/<name>.log. The plain configuration keeps melange's default
+# source dir, its own directory. The compiled configuration's own directory
+# holds the sources' tree, so the companion's overlay is its source dir.
+strict_build() {
+    srcdir=$(dirname "$1")
+    [ "$1" != "$compiled" ] || srcdir="$root/$(basename "$root")"
+    # shellcheck disable=SC2086 # ARGS is a list of arguments
+    "$MELANGE" build "$1" --arch=x86_64 --namespace=wolfi --strict-sources-from-cache=fetch \
+        --source-dir="$srcdir" --cache-dir="$work/$2" --out-dir="$work/out-$2" $ARGS > "$work/$2.log" 2>&1
+}
+
+# wget's own output: the word wget is always in the log, as a package to install.
+no_wget() {
+    ! grep -qE 'Connecting to |Resolving ' "$work/$1.log" || {
+        cat "$work/$1.log"
+        fail "$1: wget ran"
+    }
+}
+
+mkdir "$work/empty"
+n=0
+for c in "$cfg" "$compiled"; do
+    n=$((n + 1))
+    if strict_build "$c" empty; then
+        cat "$work/empty.log"
+        fail "empty cache: $c built without its sources in the cache"
+    fi
+    grep -q -- "--strict-sources-from-cache: refusing to fetch" "$work/empty.log" || {
+        cat "$work/empty.log"
+        fail "empty cache: $c failed, but not on the strict refusal"
+    }
+    no_wget empty
+    echo "PASS: empty cache refused for $c"
+
+    cp -a "$upstream" "$work/intact-$n"
+    strict_build "$c" "intact-$n" || { cat "$work/intact-$n.log"; fail "intact cache: $c failed"; }
+    no_wget "intact-$n"
+    echo "PASS: intact cache built for $c"
+
+    # Every artifact's bytes swapped, the .uri records left alone.
+    cp -a "$upstream" "$work/swapped-$n"
+    for f in "$work/swapped-$n"/sha256:* "$work/swapped-$n"/sha512:*; do
+        [ -f "$f" ] || continue
+        case "$f" in *.uri) continue ;; esac
+        echo "swapped" > "$f"
+    done
+    if strict_build "$c" "swapped-$n"; then
+        cat "$work/swapped-$n.log"
+        fail "swapped bytes: $c built from a tampered cache"
+    fi
+    grep -qE "fetch: Expected sha(256|512) does not match" "$work/swapped-$n.log" || {
+        cat "$work/swapped-$n.log"
+        fail "swapped bytes: $c failed, but not on the checksum"
+    }
+    no_wget "swapped-$n"
+    echo "PASS: swapped bytes refused for $c"
+done

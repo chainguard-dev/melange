@@ -41,6 +41,10 @@ const (
 	fetchStrictBareURI = "https://example.com/foo-1.tar.gz"
 )
 
+// fetchSaveStub is a wget stub body that saves "artifact\n" under the basename
+// of the URI it is given, which is the name the script looks for.
+const fetchSaveStub = "for a; do last=$a; done\nprintf 'artifact\\n' > \"$(basename \"$last\")\"\nexit 0"
+
 var fetchStrictEnv = map[string]string{"MELANGE_SOURCE_RESTORE": "1", "MELANGE_SOURCE_STRICT": "1"}
 
 // fetchStrictRun runs the fetch script with the given inputs in work, against
@@ -55,6 +59,13 @@ func fetchStrictRun(t *testing.T, work, cache string, with, environ map[string]s
 // records its arguments.
 func fetchStrictRunStub(t *testing.T, body, work, cache string, with, environ map[string]string) (string, []string, error) {
 	t.Helper()
+	return fetchRunStubOnPath(t, body, os.Getenv("PATH"), work, cache, with, environ)
+}
+
+// fetchRunStubOnPath is fetchStrictRunStub with the script's PATH set to the
+// wget stub followed by path.
+func fetchRunStubOnPath(t *testing.T, body, path, work, cache string, with, environ map[string]string) (string, []string, error) {
+	t.Helper()
 	_, err := exec.LookPath("busybox")
 	credentialsRequire(t, err, "busybox")
 
@@ -65,7 +76,7 @@ func fetchStrictRunStub(t *testing.T, body, work, cache string, with, environ ma
 
 	cmd := credentialsCommand(t, "fetch", cache, with, environ)
 	cmd.Dir = work
-	cmd.Env = append(cmd.Env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(cmd.Env, "PATH="+bin+string(os.PathListSeparator)+path)
 	out, runErr := cmd.CombinedOutput()
 
 	var args []string
@@ -348,10 +359,7 @@ func TestFetchStrictExpectedNoneFindsStash(t *testing.T) {
 	stash := t.TempDir()
 	with := map[string]string{"uri": fetchStrictURI, "expected-none": "true", "extract": "false"}
 
-	// The stub saves the artifact under the basename of the URI it is given,
-	// which is the name the script looks for.
-	save := "for a; do last=$a; done\nprintf 'artifact\\n' > \"$(basename \"$last\")\"\nexit 0"
-	out, wget, err := fetchStrictRunStub(t, save, t.TempDir(), t.TempDir(), with, map[string]string{"MELANGE_SOURCE_STASH": stash})
+	out, wget, err := fetchStrictRunStub(t, fetchSaveStub, t.TempDir(), t.TempDir(), with, map[string]string{"MELANGE_SOURCE_STASH": stash})
 	require.NoError(t, err, out)
 	require.Contains(t, wget, fetchStrictURI, out)
 	got, err := os.ReadFile(filepath.Join(stash, "sha256:"+s256))
@@ -435,5 +443,121 @@ func TestFetchStrictExpectedNoneWorkspaceFile(t *testing.T) {
 	require.NotContains(t, out, fetchStrictRefusal)
 	got, err := os.ReadFile(filepath.Join(work, "foo-1.tar.gz"))
 	require.NoError(t, err)
+	require.Equal(t, body, got)
+}
+
+// fetchNoSedPath is a PATH directory holding, as busybox applets, every tool
+// the fetch script runs except wget and sed.
+func fetchNoSedPath(t *testing.T) string {
+	t.Helper()
+	bb, err := exec.LookPath("busybox")
+	credentialsRequire(t, err, "busybox")
+	dir := t.TempDir()
+	for _, tool := range []string{"awk", "basename", "cat", "cp", "grep", "head", "mkdir", "mktemp", "rm", "sha256sum", "sha512sum", "sort", "tar"} {
+		require.NoError(t, os.Symlink(bb, filepath.Join(dir, tool)))
+	}
+	return dir
+}
+
+// fetch declares only wget, so without a MELANGE_SOURCE_* variable its script
+// must run where sed is missing, on a cache miss and on a cache hit alike.
+func TestFetchWithoutSed(t *testing.T) {
+	t.Parallel()
+	body := []byte("artifact\n")
+	s256, _ := fetchStrictSums(body)
+	with := map[string]string{"uri": fetchStrictURI, "expected-sha256": s256, "extract": "false"}
+
+	t.Run("cache miss", func(t *testing.T) {
+		t.Parallel()
+		out, wget, err := fetchRunStubOnPath(t, fetchSaveStub, fetchNoSedPath(t), t.TempDir(), t.TempDir(), with, nil)
+		require.NoError(t, err, out)
+		require.Contains(t, wget, fetchStrictURI, out)
+		require.Contains(t, out, "fetch: Expected sha256: "+s256)
+	})
+
+	t.Run("cache hit", func(t *testing.T) {
+		t.Parallel()
+		cache, work := t.TempDir(), t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(cache, "sha256:"+s256), body, 0o644))
+		out, wget, err := fetchRunStubOnPath(t, "exit 1", fetchNoSedPath(t), work, cache, with, nil)
+		require.NoError(t, err, out)
+		require.Nil(t, wget, "wget must not be called\n%s", out)
+		require.Contains(t, out, "sha256:"+s256+" in cache")
+		require.Contains(t, out, "fetch: Expected sha256: "+s256)
+		got, err := os.ReadFile(filepath.Join(work, filepath.Base(fetchStrictURI)))
+		require.NoError(t, err, out)
+		require.Equal(t, body, got)
+	})
+}
+
+// Every strict refusal names the URI without its userinfo, query or fragment,
+// including those for a URL record that matches the cleaned URI.
+func TestFetchStrictRefusalsStripURI(t *testing.T) {
+	t.Parallel()
+	s256, _ := fetchStrictSums([]byte("artifact\n"))
+	for _, tt := range []struct {
+		name   string
+		with   map[string]string
+		cache  map[string]string
+		reason string
+	}{
+		{
+			name:   "expected-none with a checksum",
+			with:   map[string]string{"expected-none": "true", "expected-sha256": s256},
+			reason: "expected-none cannot be combined",
+		},
+		{
+			name: "recorded artifact does not match its name",
+			with: map[string]string{"expected-none": "true"},
+			cache: map[string]string{
+				"sha256:" + s256:          "swapped\n",
+				"sha256:" + s256 + ".uri": fetchStrictBareURI + "\n",
+			},
+			reason: "the recorded artifact sha256:" + s256 + " does not match its name",
+		},
+		{
+			name:   "recorded artifact is missing",
+			with:   map[string]string{"expected-none": "true"},
+			cache:  map[string]string{"sha256:" + s256 + ".uri": fetchStrictBareURI + "\n"},
+			reason: "the recorded artifact sha256:" + s256 + " is missing",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cache := t.TempDir()
+			for name, content := range tt.cache {
+				require.NoError(t, os.WriteFile(filepath.Join(cache, name), []byte(content), 0o644))
+			}
+			with := map[string]string{"uri": fetchStrictURI, "extract": "false"}
+			maps.Copy(with, tt.with)
+			out, wget, err := fetchStrictRun(t, t.TempDir(), cache, with, fetchStrictEnv)
+			require.Error(t, err, out)
+			require.Nil(t, wget, "wget must not be called\n%s", out)
+			require.True(t, strings.HasPrefix(out, fetchStrictRefusal+" "+fetchStrictBareURI+": "), "output must start with the refusal and the bare URI:\n%s", out)
+			require.Contains(t, out, tt.reason)
+			for _, leak := range []string{credentialsTestSecret, "u:", "@example.com", "?token", "#frag"} {
+				require.NotContains(t, out, leak)
+			}
+		})
+	}
+}
+
+// With only MELANGE_SOURCE_RESTORE, an expected-none fetch of a URI with
+// credentials finds the artifact by the record of the cleaned URI.
+func TestFetchRestoreExpectedNoneFindsCleanURIRecord(t *testing.T) {
+	t.Parallel()
+	body := []byte("artifact\n")
+	s256, _ := fetchStrictSums(body)
+	cache, work := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "sha256:"+s256), body, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "sha256:"+s256+".uri"), []byte(fetchStrictBareURI+"\n"), 0o644))
+	out, wget, err := fetchStrictRun(t, work, cache, map[string]string{
+		"uri": fetchStrictURI, "expected-none": "true", "extract": "false",
+	}, map[string]string{"MELANGE_SOURCE_RESTORE": "1"})
+	require.NoError(t, err, out)
+	require.Nil(t, wget, "wget must not be called\n%s", out)
+	require.Contains(t, out, "sha256:"+s256+" in cache, by its URL")
+	got, err := os.ReadFile(filepath.Join(work, filepath.Base(fetchStrictURI)))
+	require.NoError(t, err, out)
 	require.Equal(t, body, got)
 }

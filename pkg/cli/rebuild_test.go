@@ -19,6 +19,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -102,17 +103,7 @@ func TestRebuildOptions_StrictSourcesFromCache(t *testing.T) {
 	cfg := &config.Configuration{Package: config.Package{Name: "hello"}}
 	cfgpurl := purl.PackageURL{Namespace: "wolfi-dev", Name: "os", Subpath: "hello.yaml"}
 
-	// The smallest companion that verifies: one empty manifest, which pins to
-	// itself.
-	companion := filepath.Join(t.TempDir(), "hello-source-1-r0.apk")
-	f, err := os.Create(companion)
-	require.NoError(t, err)
-	gz := gzip.NewWriter(f)
-	tw := tar.NewWriter(gz)
-	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "usr/src/hello/SOURCES.sha256", Typeflag: tar.TypeReg, Mode: 0o644}))
-	require.NoError(t, tw.Close())
-	require.NoError(t, gz.Close())
-	require.NoError(t, f.Close())
+	companion := emptyCompanion(t)
 
 	for _, tt := range []struct {
 		values  []string // one --strict-sources-from-cache each
@@ -126,6 +117,12 @@ func TestRebuildOptions_StrictSourcesFromCache(t *testing.T) {
 		{values: []string{"Git-Checkout"}, wantErr: `unknown step kind "Git-Checkout"`},
 		{values: []string{"Fetch"}, wantErr: `unknown step kind "Fetch"; accepted: git-checkout, fetch`},
 		{values: []string{"bogus"}, wantErr: `unknown step kind "bogus"; accepted: git-checkout, fetch`},
+		{values: []string{""}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{values: []string{"fetch,"}, wantErr: `unknown step kind ""`},
+		{values: []string{"fetch", ""}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{values: []string{"git-checkout", ""}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{values: []string{"", "git-checkout"}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{values: []string{"", "fetch"}, wantErr: "empty value; accepted: git-checkout, fetch"},
 	} {
 		args := []string{"--runner=bubblewrap", "--source-package=" + companion}
 		for _, v := range tt.values {
@@ -144,10 +141,77 @@ func TestRebuildOptions_StrictSourcesFromCache(t *testing.T) {
 			applyErr = errors.Join(applyErr, opt(b))
 		}
 		if tt.wantErr != "" {
-			require.ErrorContains(t, applyErr, tt.wantErr)
+			require.ErrorContains(t, applyErr, tt.wantErr, tt.values)
 			continue
 		}
 		require.NoError(t, applyErr)
 		require.Equal(t, tt.want, b.StrictSourcesFromCache)
+	}
+}
+
+// emptyCompanion writes the smallest companion that verifies: one empty
+// manifest, which pins to itself.
+func emptyCompanion(t *testing.T) string {
+	t.Helper()
+	companion := filepath.Join(t.TempDir(), "hello-source-1-r0.apk")
+	f, err := os.Create(companion)
+	require.NoError(t, err)
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "usr/src/hello/SOURCES.sha256", Typeflag: tar.TypeReg, Mode: 0o644}))
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+	require.NoError(t, f.Close())
+	return companion
+}
+
+// A value is one line: a line after the first is a kind that would otherwise
+// be dropped, leaving its strict check off.
+func TestStrictSourcesFromCacheMultiline(t *testing.T) {
+	companion := emptyCompanion(t)
+	commands := map[string]func(value string) error{
+		"build": func(value string) error {
+			flags, _, err := ParseBuildFlags([]string{"--strict-sources-from-cache=" + value})
+			if err != nil {
+				return err
+			}
+			opts, err := flags.BuildOptions(t.Context())
+			if err != nil {
+				return err
+			}
+			return applyAll(&build.Build{}, opts)
+		},
+		"test": func(value string) error {
+			flags, _, err := ParseTestFlags([]string{"--strict-sources-from-cache=" + value})
+			if err != nil {
+				return err
+			}
+			opts, err := flags.TestOptions(t.Context())
+			if err != nil {
+				return err
+			}
+			return applyAllTest(&build.Test{}, opts)
+		},
+		"rebuild": func(value string) error {
+			flags, _, err := ParseRebuildFlags([]string{"--runner=bubblewrap", "--source-package=" + companion, "--strict-sources-from-cache=" + value})
+			if err != nil {
+				return err
+			}
+			flags.workDir = t.TempDir()
+			opts, err := flags.rebuildOptions(t.Context(), &goapk.PackageInfo{Name: "hello", Origin: "hello"}, &config.Configuration{Package: config.Package{Name: "hello"}}, &spdx.Package{}, purl.PackageURL{Namespace: "wolfi-dev", Name: "os", Subpath: "hello.yaml"}, []byte{})
+			if err != nil {
+				return err
+			}
+			return applyAll(&build.Build{}, opts)
+		},
+	}
+	for name, run := range commands {
+		// the same path accepts a one-line value
+		require.NoError(t, run("fetch"), name)
+		for _, value := range []string{"fetch\nbogus", "git-checkout\r\nbogus", "\nfetch", "fetch\n"} {
+			t.Run(fmt.Sprintf("%s %q", name, value), func(t *testing.T) {
+				require.ErrorContains(t, run(value), "--strict-sources-from-cache")
+			})
+		}
 	}
 }

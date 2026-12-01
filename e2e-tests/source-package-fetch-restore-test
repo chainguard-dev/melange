@@ -31,11 +31,14 @@ compiled="$root/$(basename "$root").yaml"
 [ -f "$compiled" ] || fail "$companion carries no compiled configuration"
 
 # strict_build <config> <name>: build taking sources only from $work/<name>,
-# logging to $work/<name>.log. The plain configuration keeps melange's default
-# source dir, its own directory. The compiled configuration's own directory
-# holds the sources' tree, so the companion's overlay is its source dir.
+# logging to $work/<name>.log. The plain configuration uses its own directory as
+# the source dir, unless that is the working directory: the build would then
+# copy the working directory into the workspace, so an empty dir stands in.
+# The compiled configuration's own directory holds the sources' tree, so the
+# companion's overlay is its source dir.
 strict_build() {
     srcdir=$(dirname "$1")
+    [ "$(cd "$srcdir" && pwd -P)" != "$(pwd -P)" ] || srcdir="$work/nosrc"
     [ "$1" != "$compiled" ] || srcdir="$root/$(basename "$root")"
     # shellcheck disable=SC2086 # ARGS is a list of arguments
     "$MELANGE" build "$1" --arch=x86_64 --namespace=wolfi --strict-sources-from-cache=fetch \
@@ -50,7 +53,7 @@ no_wget() {
     }
 }
 
-mkdir "$work/empty"
+mkdir "$work/empty" "$work/nosrc"
 n=0
 for c in "$cfg" "$compiled"; do
     n=$((n + 1))

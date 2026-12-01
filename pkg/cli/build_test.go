@@ -106,6 +106,11 @@ func TestStrictSourcesFromCacheFlag(t *testing.T) {
 		{args: []string{"--strict-sources-from-cache="}, wantErr: "empty"},
 		{args: []string{"--strict-sources-from-cache=Git-Checkout"}, wantErr: `unknown step kind "Git-Checkout"`},
 		{args: []string{"--strict-sources-from-cache=git-checkout,"}, wantErr: `unknown step kind ""`},
+		// pflag's StringSlice drops an empty value that is not the first
+		{args: []string{"--strict-sources-from-cache=fetch", "--strict-sources-from-cache="}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{args: []string{"--strict-sources-from-cache=git-checkout", "--strict-sources-from-cache="}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{args: []string{"--strict-sources-from-cache=", "--strict-sources-from-cache=git-checkout"}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{args: []string{"--strict-sources-from-cache=", "--strict-sources-from-cache=fetch"}, wantErr: "empty value; accepted: git-checkout, fetch"},
 	} {
 		t.Run(fmt.Sprint(tt.args), func(t *testing.T) {
 			fs := pflag.NewFlagSet("build", pflag.ContinueOnError)
@@ -149,6 +154,25 @@ func TestStrictSourcesFromCacheHelp(t *testing.T) {
 		f := fs.Lookup("strict-sources-from-cache")
 		require.NotNil(t, f, name)
 		require.Contains(t, f.Usage, "step kinds (git-checkout, fetch)", name)
+	}
+}
+
+// The flag renders in the help, and so in docs/md, as a plain string slice.
+func TestStrictSourcesFromCacheUsage(t *testing.T) {
+	for name, add := range map[string]func(*pflag.FlagSet){
+		"build":   func(fs *pflag.FlagSet) { addBuildFlags(fs, &BuildFlags{}) },
+		"test":    func(fs *pflag.FlagSet) { addTestFlags(fs, &TestFlags{}) },
+		"rebuild": func(fs *pflag.FlagSet) { addRebuildFlags(fs, &RebuildFlags{}) },
+	} {
+		fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		add(fs)
+		f := fs.Lookup("strict-sources-from-cache")
+		require.NotNil(t, f, name)
+		got := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		got.AddFlag(f)
+		want := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		want.StringSlice(f.Name, nil, f.Usage)
+		require.Equal(t, want.FlagUsages(), got.FlagUsages(), name)
 	}
 }
 

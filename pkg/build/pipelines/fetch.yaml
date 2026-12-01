@@ -83,8 +83,12 @@ pipeline:
       # the URI, spliced into the script once
       uri_in='${{inputs.uri}}'
       bn=$(basename "$uri_in")
-      # the URI as recorded and as shown in messages: no userinfo, query or fragment
-      uri=$(printf '%s\n' "$uri_in" | sed -e 's|://[^/?#]*@|://|' -e 's|[?#].*$||')
+      # the URI as recorded and as shown in messages: no userinfo, query or fragment.
+      # Only the restore lookup and the strict refusals read it, so a build with
+      # neither variable runs without sed.
+      if [ -n "${MELANGE_SOURCE_RESTORE:-}${MELANGE_SOURCE_STRICT:-}" ]; then
+        uri=$(printf '%s\n' "$uri_in" | sed -e 's|://[^/?#]*@|://|' -e 's|[?#].*$||')
+      fi
 
       if [ -n "${MELANGE_SOURCE_STRICT:-}" ] && [ -n "${{inputs.expected-none}}" ] && { [ -n "${{inputs.expected-sha256}}" ] || [ -n "${{inputs.expected-sha512}}" ]; }; then
         printf -- '--strict-sources-from-cache: refusing to fetch %s: expected-none cannot be combined with expected-sha256 or expected-sha512\n' "$uri"
@@ -108,12 +112,14 @@ pipeline:
       elif [ -n "${MELANGE_SOURCE_RESTORE:-}" ]; then
         # No checksum to look the artifact up by. A -source companion names
         # such an artifact by the SHA-256 of what was fetched and records the
-        # URL beside it (below); find it by that URL, and take it only if its
-        # bytes still hash to its name, so a rebuild from the companion needs
-        # no network for it either. Nothing but the record vouches for the
-        # bytes, so only a build that asked to restore from a companion --
-        # whose cache the pin in the binary package has verified -- looks;
-        # an ordinary build with a cache it did not vet fetches as before.
+        # URL beside it (below). Find it by that URL, and take it only if its
+        # bytes still hash to their name. Nothing but the record vouches for
+        # the bytes.
+        # Two cases run this lookup. A companion restore uses a cache that
+        # the pin in the binary package has verified.
+        # --strict-sources-from-cache (MELANGE_SOURCE_STRICT) uses any
+        # --cache-dir, and no pin vouches for that cache.
+        # An ordinary build fetches as before.
         for u in /var/cache/melange/sha256:*.uri; do
           [ -f "$u" ] || continue
           [ "$(head -n 1 "$u")" = "$uri" ] || continue

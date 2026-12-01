@@ -48,12 +48,19 @@ var fetchStrictEnv = map[string]string{"MELANGE_SOURCE_RESTORE": "1", "MELANGE_S
 // it was not called, and the error.
 func fetchStrictRun(t *testing.T, work, cache string, with, environ map[string]string) (string, []string, error) {
 	t.Helper()
+	return fetchStrictRunStub(t, "exit 1", work, cache, with, environ)
+}
+
+// fetchStrictRunStub is fetchStrictRun with a wget that runs body after it
+// records its arguments.
+func fetchStrictRunStub(t *testing.T, body, work, cache string, with, environ map[string]string) (string, []string, error) {
+	t.Helper()
 	_, err := exec.LookPath("busybox")
 	credentialsRequire(t, err, "busybox")
 
 	bin := t.TempDir()
 	log := filepath.Join(bin, "wget.log")
-	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '" + log + "'\nexit 1\n"
+	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '" + log + "'\n" + body + "\n"
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "wget"), []byte(stub), 0o755))
 
 	cmd := credentialsCommand(t, "fetch", cache, with, environ)
@@ -302,4 +309,131 @@ func TestFetchStrictExpectedNoneRecordMismatch(t *testing.T) {
 	require.NotContains(t, out, "has no")
 	_, err = os.Lstat(filepath.Join(work, "foo-1.tar.gz"))
 	require.ErrorIs(t, err, os.ErrNotExist, "the mismatched artifact must not be copied\n%s", out)
+}
+
+// A strict expected-none fetch takes no artifact whose URL record names
+// another URL: it refuses as on a miss. With only MELANGE_SOURCE_RESTORE the
+// same cache leads to wget.
+func TestFetchStrictExpectedNoneOtherURL(t *testing.T) {
+	t.Parallel()
+	body := []byte("artifact\n")
+	s256, _ := fetchStrictSums(body)
+	cache := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "sha256:"+s256), body, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "sha256:"+s256+".uri"), []byte("https://example.com/bar-2.tar.gz\n"), 0o644))
+	with := map[string]string{"uri": fetchStrictBareURI, "expected-none": "true", "extract": "false"}
+
+	work := t.TempDir()
+	out, wget, err := fetchStrictRun(t, work, cache, with, fetchStrictEnv)
+	require.Error(t, err, out)
+	require.Nil(t, wget, "wget must not be called\n%s", out)
+	require.True(t, strings.HasPrefix(out, fetchStrictRefusal), "output must start with the refusal:\n%s", out)
+	require.Contains(t, out, "the cache has no sha256:*.uri record")
+	require.NotContains(t, out, "in cache")
+	_, err = os.Lstat(filepath.Join(work, "foo-1.tar.gz"))
+	require.ErrorIs(t, err, os.ErrNotExist, "the other URL's artifact must not be copied\n%s", out)
+
+	out, wget, err = fetchStrictRun(t, t.TempDir(), cache, with, map[string]string{"MELANGE_SOURCE_RESTORE": "1"})
+	require.Error(t, err, "the wget stub fails\n%s", out)
+	require.Contains(t, wget, fetchStrictBareURI, out)
+	require.NotContains(t, out, "in cache")
+}
+
+// What a non-strict expected-none fetch stashes from a URI with credentials, a
+// strict fetch of the same URI finds again by its URL.
+func TestFetchStrictExpectedNoneFindsStash(t *testing.T) {
+	t.Parallel()
+	body := []byte("artifact\n")
+	s256, _ := fetchStrictSums(body)
+	stash := t.TempDir()
+	with := map[string]string{"uri": fetchStrictURI, "expected-none": "true", "extract": "false"}
+
+	// The stub saves the artifact under the basename of the URI it is given,
+	// which is the name the script looks for.
+	save := "for a; do last=$a; done\nprintf 'artifact\\n' > \"$(basename \"$last\")\"\nexit 0"
+	out, wget, err := fetchStrictRunStub(t, save, t.TempDir(), t.TempDir(), with, map[string]string{"MELANGE_SOURCE_STASH": stash})
+	require.NoError(t, err, out)
+	require.Contains(t, wget, fetchStrictURI, out)
+	got, err := os.ReadFile(filepath.Join(stash, "sha256:"+s256))
+	require.NoError(t, err, out)
+	require.Equal(t, body, got)
+	got, err = os.ReadFile(filepath.Join(stash, "sha256:"+s256+".uri"))
+	require.NoError(t, err, out)
+	require.Equal(t, fetchStrictBareURI+"\n", string(got))
+
+	work := t.TempDir()
+	out, wget, err = fetchStrictRun(t, work, stash, with, fetchStrictEnv)
+	require.NoError(t, err, out)
+	require.Nil(t, wget, "wget must not be called\n%s", out)
+	require.Contains(t, out, "sha256:"+s256+" in cache, by its URL")
+	got, err = os.ReadFile(filepath.Join(work, filepath.Base(fetchStrictURI)))
+	require.NoError(t, err, out)
+	require.Equal(t, body, got)
+}
+
+// A strict expected-none fetch passes over a matching URL record whose bytes
+// do not hash to its name and takes a later valid one.
+func TestFetchStrictExpectedNoneSkipsBadRecord(t *testing.T) {
+	t.Parallel()
+	body := []byte("artifact\n")
+	s256, _ := fetchStrictSums(body)
+	// all zeros sorts before any other sha256, so the bad record is tried first
+	bad := "sha256:" + strings.Repeat("0", 64)
+	cache, work := t.TempDir(), t.TempDir()
+	for name, content := range map[string]string{
+		bad:                       "swapped\n",
+		bad + ".uri":              fetchStrictBareURI + "\n",
+		"sha256:" + s256:          string(body),
+		"sha256:" + s256 + ".uri": fetchStrictBareURI + "\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(cache, name), []byte(content), 0o644))
+	}
+	out, wget, err := fetchStrictRun(t, work, cache, map[string]string{
+		"uri": fetchStrictBareURI, "expected-none": "true", "extract": "false",
+	}, fetchStrictEnv)
+	require.NoError(t, err, out)
+	require.Nil(t, wget, "wget must not be called\n%s", out)
+	require.Contains(t, out, "sha256:"+s256+" in cache, by its URL")
+	require.NotContains(t, out, fetchStrictRefusal)
+	got, err := os.ReadFile(filepath.Join(work, "foo-1.tar.gz"))
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+}
+
+// A strict expected-none fetch whose URL record matches, but whose artifact
+// is not in the cache, fails without wget and names the missing artifact.
+func TestFetchStrictExpectedNoneRecordArtifactMissing(t *testing.T) {
+	t.Parallel()
+	s256, _ := fetchStrictSums([]byte("artifact\n"))
+	cache, work := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "sha256:"+s256+".uri"), []byte(fetchStrictBareURI+"\n"), 0o644))
+	out, wget, err := fetchStrictRun(t, work, cache, map[string]string{
+		"uri": fetchStrictBareURI, "expected-none": "true", "extract": "false",
+	}, fetchStrictEnv)
+	require.Error(t, err, out)
+	require.Nil(t, wget, "wget must not be called\n%s", out)
+	require.True(t, strings.HasPrefix(out, fetchStrictRefusal), "output must start with the refusal:\n%s", out)
+	require.Contains(t, out, fetchStrictBareURI)
+	require.Contains(t, out, "the recorded artifact sha256:"+s256+" is missing")
+	require.NotContains(t, out, "has no")
+}
+
+// A strict expected-none fetch with no URL record in the cache accepts a file
+// of the URL's basename already in the workspace, as docs/BUILD-CACHE.md
+// documents.
+func TestFetchStrictExpectedNoneWorkspaceFile(t *testing.T) {
+	t.Parallel()
+	body := []byte("artifact\n")
+	work := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(work, "foo-1.tar.gz"), body, 0o644))
+	out, wget, err := fetchStrictRun(t, work, t.TempDir(), map[string]string{
+		"uri": fetchStrictBareURI, "expected-none": "true", "extract": "false",
+	}, fetchStrictEnv)
+	require.NoError(t, err, out)
+	require.Nil(t, wget, "wget must not be called\n%s", out)
+	require.Contains(t, out, "fetch: Checksum validation skipped")
+	require.NotContains(t, out, fetchStrictRefusal)
+	got, err := os.ReadFile(filepath.Join(work, "foo-1.tar.gz"))
+	require.NoError(t, err)
+	require.Equal(t, body, got)
 }

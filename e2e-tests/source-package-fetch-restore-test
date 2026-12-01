@@ -1,7 +1,8 @@
 #!/bin/sh
 # Exercise --strict-sources-from-cache=fetch against a -source companion's
 # upstream directory used as --cache-dir: an empty cache must be refused
-# before wget runs, the intact one must build without wget, and a cache whose
+# before wget runs, the intact one must build without wget and log the fetch
+# cache hit, and a cache whose
 # artifact bytes were swapped must fail on the checksum.
 #
 # usage: source-package-fetch-restore-test <config.yaml> <companion.apk>
@@ -67,6 +68,10 @@ for c in "$cfg" "$compiled"; do
     cp -a "$upstream" "$work/intact-$n"
     strict_build "$c" "intact-$n" || { cat "$work/intact-$n.log"; fail "intact cache: $c failed"; }
     no_wget "intact-$n"
+    grep -q "fetch: found .* in cache" "$work/intact-$n.log" || {
+        cat "$work/intact-$n.log"
+        fail "intact cache: $c built without logging the fetch cache hit"
+    }
     echo "PASS: intact cache built for $c"
 
     # Every artifact's bytes swapped, the .uri records left alone.

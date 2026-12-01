@@ -92,6 +92,7 @@ pipeline:
       fi
 
       bad=""
+      missing=""
       if [ -n "${{inputs.expected-sha256}}" ]; then
         fn="/var/cache/melange/sha256:${{inputs.expected-sha256}}"
         if [ -f $fn ]; then
@@ -123,6 +124,7 @@ pipeline:
             break
           fi
           [ ! -f "$fn" ] || bad="$fn"
+          [ -f "$fn" ] || missing="$fn"
         done
       fi
 
@@ -135,6 +137,9 @@ pipeline:
           need="sha512:${{inputs.expected-sha512}}"
         elif [ -n "$bad" ]; then
           printf -- '--strict-sources-from-cache: refusing to fetch %s: the recorded artifact %s does not match its name\n' "$uri" "$(basename "$bad")"
+          exit 1
+        elif [ -n "$missing" ]; then
+          printf -- '--strict-sources-from-cache: refusing to fetch %s: the recorded artifact %s is missing\n' "$uri" "$(basename "$missing")"
           exit 1
         else
           need="sha256:*.uri record for it"

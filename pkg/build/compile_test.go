@@ -120,7 +120,7 @@ func TestCompileTest(t *testing.T) {
 		t.Errorf("main test packages: want %v, got %v", want, got)
 	}
 
-	if got, want := test.Configuration.Subpackages[0].Test.Environment.Contents.Packages, []string{"subpackage-base", "subpackage-need", "subpackage=1.2.3-r4"}; !slices.Equal(got, want) {
+	if got, want := test.Configuration.Subpackages[0].Test.Environment.Contents.Packages, []string{"subpackage", "subpackage-base", "subpackage-need"}; !slices.Equal(got, want) {
 		t.Errorf("subpackage test packages: want %v, got %v", want, got)
 	}
 }
@@ -130,6 +130,10 @@ func TestCompileTestDefaultPackage(t *testing.T) {
 		Configuration: config.Configuration{
 			Package: config.Package{Name: "main", Version: "1.2.3", Epoch: 4},
 			Test:    &config.Test{},
+			Subpackages: []config.Subpackage{{
+				Name: "subpackage",
+				Test: &config.Test{},
+			}},
 		},
 	}
 
@@ -139,6 +143,10 @@ func TestCompileTestDefaultPackage(t *testing.T) {
 
 	if got, want := test.Configuration.Test.Environment.Contents.Packages, []string{"main=1.2.3-r4"}; !slices.Equal(got, want) {
 		t.Errorf("main test packages: want %v, got %v", want, got)
+	}
+
+	if got, want := test.Configuration.Subpackages[0].Test.Environment.Contents.Packages, []string{"subpackage=1.2.3-r4"}; !slices.Equal(got, want) {
+		t.Errorf("subpackage test packages: want %v, got %v", want, got)
 	}
 }
 

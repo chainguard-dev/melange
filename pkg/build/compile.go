@@ -57,7 +57,12 @@ func WithDependenciesOnly() CompileOption {
 
 func (t *Test) Compile(ctx context.Context) error {
 	cfg := t.Configuration
-	fullVersion := cfg.Package.FullVersion()
+	mainPackage := t.Package
+	versionConstraint := ""
+	if mainPackage == "" {
+		versionConstraint = "=" + cfg.Package.FullVersion()
+		mainPackage = cfg.Package.Name + versionConstraint
+	}
 
 	// TODO: Make this parameter go away when we revisit subtitutions.
 	flavor := "gnu"
@@ -106,8 +111,8 @@ func (t *Test) Compile(ctx context.Context) error {
 
 		te := &cfg.Subpackages[i].Test.Environment.Contents
 
-		// Install the exact subpackage under test.
-		te.Packages = append(te.Packages, sp.Name+"="+fullVersion)
+		// Only pin to the manifest version when no package override was supplied.
+		te.Packages = append(te.Packages, sp.Name+versionConstraint)
 
 		if err := test.CompilePipelines(ctx, sm, sp.Test.Pipeline); err != nil {
 			return fmt.Errorf("compiling subpackage %q tests: %w", sp.Name, err)
@@ -129,12 +134,7 @@ func (t *Test) Compile(ctx context.Context) error {
 
 		te := &t.Configuration.Test.Environment.Contents
 
-		// Use the configured version unless a package was explicitly selected.
-		if t.Package != "" {
-			te.Packages = append(te.Packages, t.Package)
-		} else {
-			te.Packages = append(te.Packages, cfg.Package.Name+"="+fullVersion)
-		}
+		te.Packages = append(te.Packages, mainPackage)
 
 		if err := test.CompilePipelines(ctx, sm, cfg.Test.Pipeline); err != nil {
 			return fmt.Errorf("compiling %q test pipelines: %w", t.Package, err)

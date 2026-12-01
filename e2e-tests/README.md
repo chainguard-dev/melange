@@ -7,10 +7,10 @@ Melange options are based on yaml file name.
  * `*-build.yaml`: run 'melange build'
  * `*-test.yaml`: run 'melange test'
  * `*-build-test`: run 'melange build && melange test'
-
-    If the yaml file name matches '*-nopkg', then the flag `--test-package-append`
-    will be appended for `busybox` and `python-3`.  The intent of these tests
-    is to verify that the test-package-append works.
+ * `*-nopkg-test.yaml`: run 'melange test' with an explicit published package
+   name and use `--test-package-append` to install `busybox` and `python-3`.
+   These fixtures exercise the append flag without pinning to the placeholder
+   versions in their manifests.
 
 CI discovers these files automatically and runs each one in its own job, so
 they must not depend on artifacts produced by any of the others. To run a

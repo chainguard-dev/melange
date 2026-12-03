@@ -49,7 +49,7 @@ melange test [flags]
       --rm[=true|false]                     clean up intermediate artifacts (e.g. container images, temp dirs) (default true)
       --runner string                       which runner to use to enable running commands, default is based on your platform. Options are ["bubblewrap" "docker" "qemu"]
       --source-dir string                   directory used for included sources
-      --strict-sources-from-cache strings   step kinds (git-checkout) whose steps take their sources only from --cache-dir; the test fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)
+      --strict-sources-from-cache strings   step kinds (git-checkout, fetch) whose steps take their sources only from --cache-dir; the test fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)
       --test-option strings                 build options to enable
       --test-package-append strings         extra packages to install for each of the test environments
       --timeout duration                    default timeout for tests

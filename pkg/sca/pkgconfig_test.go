@@ -15,7 +15,6 @@
 package sca
 
 import (
-	"io/fs"
 	"testing"
 	"testing/fstest"
 
@@ -26,30 +25,24 @@ import (
 	"chainguard.dev/melange/pkg/config"
 )
 
-// mapSCAFS adapts an fstest.MapFS to SCAFS.
-type mapSCAFS struct{ fstest.MapFS }
-
-func (m mapSCAFS) Readlink(name string) (string, error) {
-	return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
-}
-
-// fsHandle is an SCAHandle over an in-memory filesystem.
-type fsHandle struct {
+// pcHandle is an SCAHandle over an in-memory filesystem. mapSCAFS is
+// declared in kernel_sca_test.go.
+type pcHandle struct {
 	name, version string
 	fsys          mapSCAFS
 }
 
-func (h *fsHandle) PackageName() string     { return h.name }
-func (h *fsHandle) RelativeNames() []string { return []string{h.name} }
-func (h *fsHandle) Version() string         { return h.version }
-func (h *fsHandle) FilesystemForRelative(string) (SCAFS, error) {
+func (h *pcHandle) PackageName() string     { return h.name }
+func (h *pcHandle) RelativeNames() []string { return []string{h.name} }
+func (h *pcHandle) Version() string         { return h.version }
+func (h *pcHandle) FilesystemForRelative(string) (SCAFS, error) {
 	return h.fsys, nil
 }
-func (h *fsHandle) Filesystem() (SCAFS, error)            { return h.fsys, nil }
-func (h *fsHandle) Options() config.PackageOption         { return config.PackageOption{} }
-func (h *fsHandle) BaseDependencies() config.Dependencies { return config.Dependencies{} }
-func (h *fsHandle) InstalledPackages() map[string]string  { return map[string]string{} }
-func (h *fsHandle) PkgResolver() *apk.PkgResolver         { return nil }
+func (h *pcHandle) Filesystem() (SCAFS, error)            { return h.fsys, nil }
+func (h *pcHandle) Options() config.PackageOption         { return config.PackageOption{} }
+func (h *pcHandle) BaseDependencies() config.Dependencies { return config.Dependencies{} }
+func (h *pcHandle) InstalledPackages() map[string]string  { return map[string]string{} }
+func (h *pcHandle) PkgResolver() *apk.PkgResolver         { return nil }
 
 // TestPkgConfigRequires checks the pc: runtime dependencies generated from
 // the Requires, Requires.private and Requires.internal lines of .pc files,
@@ -116,7 +109,7 @@ Version: 9.9.9
 Requires: should-not-appear
 `
 
-	h := &fsHandle{
+	h := &pcHandle{
 		name:    "test-dev",
 		version: "1.0.0-r0",
 		fsys: mapSCAFS{fstest.MapFS{

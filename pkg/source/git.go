@@ -16,7 +16,9 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -49,7 +51,7 @@ func GitCheckout(ctx context.Context, opts *GitCheckoutOptions) error {
 		return fmt.Errorf("destination is required")
 	}
 
-	log.Infof("Cloning %s to %s", opts.Repository, opts.Destination)
+	log.Infof("Cloning %s to %s", redactGitURL(opts.Repository), opts.Destination)
 
 	cloneOpts := &git.CloneOptions{
 		URL:      opts.Repository,
@@ -58,7 +60,7 @@ func GitCheckout(ctx context.Context, opts *GitCheckoutOptions) error {
 
 	repo, err := git.PlainClone(opts.Destination, false, cloneOpts)
 	if err != nil {
-		return fmt.Errorf("failed to clone repository: %w", err)
+		return cloneError(opts.Repository, err)
 	}
 
 	if opts.ExpectedCommit != "" {
@@ -288,4 +290,43 @@ func runPatchCommand(ctx context.Context, repoPath, patchPath string) error {
 	patchCmd.Stdin = patchFile
 
 	return patchCmd.Run()
+}
+
+// redactGitURL returns a git repository URL with any user info replaced, so
+// that it is safe to log. The whole user info goes, not only the password:
+// git hosts also take a token as the user name. scp-like addresses such as
+// git@host:org/repo have no "://" and cannot carry a password, so they are
+// returned as they are.
+func redactGitURL(repo string) string {
+	scheme, rest, ok := strings.Cut(repo, "://")
+	if !ok {
+		return repo
+	}
+	if u, err := url.Parse(repo); err == nil {
+		if u.User != nil {
+			u.User = url.User("xxxxx")
+		}
+		return u.String()
+	}
+	// url.Parse rejects some passwords, such as ones with an unescaped "/",
+	// so strip everything up to the last "@" instead.
+	if _, host, ok := strings.CutLast(rest, "@"); ok {
+		return scheme + "://xxxxx@" + host
+	}
+	return repo
+}
+
+// cloneError reports a failed clone without the repository URL's user info.
+// A *url.Error quotes the URL with only the password redacted, which leaves a
+// token passed as the user name, and a parse error can quote part of the
+// password in its cause, so neither is passed on as it is.
+func cloneError(repo string, err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return fmt.Errorf("failed to clone repository %s: %w", redactGitURL(repo), err)
+	}
+	if urlErr.Op == "parse" {
+		return fmt.Errorf("failed to clone repository %s: invalid URL", redactGitURL(repo))
+	}
+	return fmt.Errorf("failed to clone repository %s: %s: %w", redactGitURL(repo), urlErr.Op, urlErr.Err)
 }

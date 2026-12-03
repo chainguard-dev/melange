@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 
+	"chainguard.dev/apko/pkg/apk/apk"
 	apko_types "chainguard.dev/apko/pkg/build/types"
 	"github.com/chainguard-dev/clog"
 	"github.com/spf13/cobra"
@@ -94,12 +95,12 @@ func BuildInitramfs(ctx context.Context, outputPath, archStr, initPackage string
 
 	log.Infof("Generating base initramfs for %s", arch)
 	log.Infof("  Init package: %s", cfg.Package)
-	log.Infof("  Repositories: %v", cfg.Repositories)
+	log.Infof("  Repositories: %v", redactURLs(cfg.Repositories))
 	if len(cfg.AdditionalPackages) > 0 {
 		log.Infof("  Additional packages: %v", cfg.AdditionalPackages)
 	}
 	if len(cfg.ExtraKeys) > 0 {
-		log.Infof("  Extra keys: %v", cfg.ExtraKeys)
+		log.Infof("  Extra keys: %v", redactURLs(cfg.ExtraKeys))
 	}
 
 	if err := container.GenerateBaseInitramfs(ctx, arch, cfg, outputPath); err != nil {
@@ -110,4 +111,14 @@ func BuildInitramfs(ctx context.Context, outputPath, archStr, initPackage string
 	log.Infof("To use this initramfs in builds, set: QEMU_BASE_INITRAMFS=%s", outputPath)
 
 	return nil
+}
+
+// redactURLs returns repository or key URLs with any credentials redacted,
+// so that they are safe to log.
+func redactURLs(urls []string) []string {
+	out := make([]string, len(urls))
+	for i, u := range urls {
+		out[i] = apk.RedactRepository(u)
+	}
+	return out
 }

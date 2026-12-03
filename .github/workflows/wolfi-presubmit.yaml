@@ -84,7 +84,7 @@ jobs:
           - fixuid # uses a diff test user
           - fping # uses get/setcaps
           - gitsign
-          - guac
+          #- guac # TODO: its upstream tests (https://github.com/wolfi-dev/os/pull/457772) call endoflife.date, api.deps.dev and mcr.microsoft.com, which the egress policy blocks
           - lzo
           - ncurses
           - perl-yaml-syck

@@ -186,7 +186,8 @@ checks:
       - vars: {PACKAGE: fixuid}
       - vars: {PACKAGE: fping}
       - vars: {PACKAGE: gitsign}
-      - vars: {PACKAGE: guac}
+      # TODO: guac is out, as in wolfi-presubmit.yaml: its upstream tests
+      # (wolfi-dev/os#457772) call hosts the egress list below does not allow.
       - vars: {PACKAGE: lzo}
       - vars: {PACKAGE: ncurses}
       - vars: {PACKAGE: perl-yaml-syck}

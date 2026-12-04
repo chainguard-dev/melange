@@ -340,130 +340,72 @@ func (b *bubblewrapOCILoader) LoadImage(ctx context.Context, layer v1.Layer, arc
 		return ref, fmt.Errorf("failed to read layer tarball: %w", err)
 	}
 	defer rc.Close()
+	// Creating every entry through root makes symlinks and hardlinks in the
+	// layer resolve inside the guest root.
+	root, err := os.OpenRoot(guestDir)
+	if err != nil {
+		return ref, fmt.Errorf("failed to open guest root: %w", err)
+	}
+	defer root.Close()
 	tr := tar.NewReader(rc)
 	for {
 		hdr, err := tr.Next()
 		if err != nil {
 			break
 		}
-		// #nosec G305 - Extracting trusted container image in controlled build environment
-		fullname := filepath.Join(guestDir, hdr.Name)
-		fullAbs, err := filepath.Abs(fullname)
-		if err != nil {
-			return ref, fmt.Errorf("failed to get absolute path for %s: %w", fullname, err)
-		}
-		guestAbs, err := filepath.Abs(guestDir)
-		if err != nil {
-			return ref, fmt.Errorf("failed to get absolute path for %s: %w", guestDir, err)
-		}
-		rel, err := filepath.Rel(guestAbs, fullAbs)
-		if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(hdr.Name) || strings.Contains(hdr.Name, "..") {
-			clog.Infof("skipping potentially unsafe archive entry: %q", hdr.Name)
-			continue
-		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			mode := hdr.FileInfo().Mode()
-			if err := os.MkdirAll(fullname, mode.Perm()); err != nil {
-				return ref, fmt.Errorf("failed to create directory %s: %w", fullname, err)
+			if err := root.MkdirAll(hdr.Name, mode.Perm()); err != nil {
+				return ref, fmt.Errorf("failed to create directory %s: %w", hdr.Name, err)
 			}
 			// MkdirAll carries only permission bits (and applies the umask),
 			// so setuid/setgid/sticky have to be applied separately.
 			if special := mode & specialModeBits; special != 0 {
-				if err := os.Chmod(fullname, mode.Perm()|special); err != nil {
-					return ref, fmt.Errorf("failed to chmod directory %s: %w", fullname, err)
+				if err := root.Chmod(hdr.Name, mode.Perm()|special); err != nil {
+					return ref, fmt.Errorf("failed to chmod directory %s: %w", hdr.Name, err)
 				}
 			}
 			continue
 		case tar.TypeReg:
-			f, err := os.OpenFile(fullname, os.O_CREATE|os.O_WRONLY, hdr.FileInfo().Mode().Perm()) // #nosec G304 - Extracting OCI image layer file
+			f, err := root.OpenFile(hdr.Name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, hdr.FileInfo().Mode().Perm())
 			if err != nil {
-				return ref, fmt.Errorf("failed to create file %s: %w", fullname, err)
+				return ref, fmt.Errorf("failed to create file %s: %w", hdr.Name, err)
 			}
 			// #nosec G110 - Extracting trusted container image in controlled build environment
 			if _, err := io.Copy(f, tr); err != nil {
 				_ = f.Close() // Ignore error in error path
-				return ref, fmt.Errorf("failed to copy file %s: %w", fullname, err)
+				return ref, fmt.Errorf("failed to copy file %s: %w", hdr.Name, err)
 			}
 
+			// Xattrs go on the descriptor the Root opened. A path built with
+			// filepath.Join cleans .. before resolving symlinks, so it can name
+			// a different file than the one written, even one outside the guest
+			// root. They are set after the copy because a write clears
+			// security.capability.
+			for k, v := range hdr.PAXRecords {
+				attrName, ok := strings.CutPrefix(k, "SCHILY.xattr.")
+				if !ok {
+					continue
+				}
+				if err := unix.Fsetxattr(int(f.Fd()), attrName, []byte(v), 0); err != nil {
+					_ = f.Close() // Ignore error in error path
+					return ref, fmt.Errorf("unable to set xattr %s on %s: %w", attrName, hdr.Name, err)
+				}
+			}
 			if err := f.Close(); err != nil {
-				return ref, fmt.Errorf("failed to close file %s: %w", fullname, err)
+				return ref, fmt.Errorf("failed to close file %s: %w", hdr.Name, err)
 			}
+			continue
 		case tar.TypeSymlink:
-			// #nosec G305 - Path is validated below using EvalSymlinks and boundary checks
-			symlinkPath := filepath.Join(guestDir, hdr.Name)
-
-			symlinkDir := filepath.Dir(symlinkPath)
-			symlinkDirResolved := symlinkDir
-			if evalDir, err := filepath.EvalSymlinks(symlinkDir); err == nil {
-				symlinkDirResolved = evalDir
-			}
-
-			symlinkDirAbs, err := filepath.Abs(symlinkDirResolved)
-			if err != nil {
-				clog.Infof("skipping symlink with invalid location: %q: %v", hdr.Name, err)
-				continue
-			}
-			symlinkDirRel, err := filepath.Rel(guestAbs, symlinkDirAbs)
-			if err != nil || strings.HasPrefix(symlinkDirRel, "..") {
-				clog.Infof("skipping symlink location outside extraction directory: %q (resolves to %q)", hdr.Name, symlinkDirAbs)
-				continue
-			}
-
-			// #nosec G305 - Target path validated below with boundary checks to prevent escape
-			targetPath := filepath.Join(symlinkDirResolved, hdr.Linkname)
-			targetAbs, err := filepath.Abs(targetPath)
-			if err != nil {
-				clog.Infof("skipping symlink with invalid target: %q -> %q: %v", hdr.Name, hdr.Linkname, err)
-				continue
-			}
-
-			targetRel, err := filepath.Rel(guestAbs, targetAbs)
-			if err != nil || strings.HasPrefix(targetRel, "..") || filepath.IsAbs(targetRel) {
-				clog.Infof("skipping symlink pointing outside extraction directory: %q -> %q (resolves to %q)", hdr.Name, hdr.Linkname, targetAbs)
-				continue
-			}
-
-			if err := os.Symlink(hdr.Linkname, symlinkPath); err != nil {
-				return ref, fmt.Errorf("failed to create symlink %s: %w", fullname, err)
+			// Root.Symlink stores the target unchanged, so an absolute target
+			// resolves once bwrap binds guestDir as /.
+			if err := root.Symlink(hdr.Linkname, hdr.Name); err != nil {
+				return ref, fmt.Errorf("failed to create symlink %s: %w", hdr.Name, err)
 			}
 		case tar.TypeLink:
-			// #nosec G305 - Paths are validated below using EvalSymlinks and boundary checks
-			hardlinkPath := filepath.Join(guestDir, hdr.Name)
-			// #nosec G305 - Target path validated below with boundary checks to prevent escape
-			hardlinkTarget := filepath.Join(guestDir, hdr.Linkname)
-
-			hardlinkDir := filepath.Dir(hardlinkPath)
-			hardlinkDirResolved := hardlinkDir
-			if evalDir, err := filepath.EvalSymlinks(hardlinkDir); err == nil {
-				hardlinkDirResolved = evalDir
-			}
-
-			hardlinkDirAbs, err := filepath.Abs(hardlinkDirResolved)
-			if err != nil {
-				clog.Infof("skipping hardlink with invalid location: %q: %v", hdr.Name, err)
-				continue
-			}
-			hardlinkDirRel, err := filepath.Rel(guestAbs, hardlinkDirAbs)
-			if err != nil || strings.HasPrefix(hardlinkDirRel, "..") {
-				clog.Infof("skipping hardlink location outside extraction directory: %q (resolves to %q)", hdr.Name, hardlinkDirAbs)
-				continue
-			}
-
-			targetAbs, err := filepath.Abs(hardlinkTarget)
-			if err != nil {
-				clog.Infof("skipping hardlink with invalid target: %q -> %q: %v", hdr.Name, hdr.Linkname, err)
-				continue
-			}
-
-			targetRel, err := filepath.Rel(guestAbs, targetAbs)
-			if err != nil || strings.HasPrefix(targetRel, "..") || filepath.IsAbs(hdr.Linkname) {
-				clog.Infof("skipping hardlink pointing outside extraction directory: %q -> %q (resolves to %q)", hdr.Name, hdr.Linkname, targetAbs)
-				continue
-			}
-
-			if err := os.Link(hardlinkTarget, hardlinkPath); err != nil {
-				return ref, fmt.Errorf("failed to create hardlink %s: %w", fullname, err)
+			if err := root.Link(hdr.Linkname, hdr.Name); err != nil {
+				return ref, fmt.Errorf("failed to create hardlink %s: %w", hdr.Name, err)
 			}
 		default:
 			// TODO: Is this correct? We are loading these into the directory, so character devices and such
@@ -471,13 +413,12 @@ func (b *bubblewrapOCILoader) LoadImage(ctx context.Context, layer v1.Layer, arc
 			continue
 		}
 
-		for k, v := range hdr.PAXRecords {
-			if !strings.HasPrefix(k, "SCHILY.xattr.") {
-				continue
-			}
-			attrName := strings.TrimPrefix(k, "SCHILY.xattr.")
-			if err := unix.Setxattr(fullname, attrName, []byte(v), 0); err != nil {
-				return ref, fmt.Errorf("unable to set xattr %s on %s: %w", attrName, hdr.Name, err)
+		// Only symlink and hardlink entries reach here. Neither has a
+		// descriptor of its own, and an xattr call on one would land on the
+		// link target, so their xattrs are dropped.
+		for k := range hdr.PAXRecords {
+			if attrName, ok := strings.CutPrefix(k, "SCHILY.xattr."); ok {
+				clog.FromContext(ctx).Debugf("skipping xattr %s on link entry %s", attrName, hdr.Name)
 			}
 		}
 	}

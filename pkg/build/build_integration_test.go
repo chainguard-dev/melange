@@ -16,6 +16,7 @@ import (
 
 	"chainguard.dev/apko/pkg/sbom/generator/spdx"
 	"github.com/google/go-cmp/cmp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"chainguard.dev/melange/pkg/container"
 	"chainguard.dev/melange/pkg/container/docker"
@@ -61,6 +62,8 @@ func TestBuild_BuildPackage(t *testing.T) {
 				// runner for the environment.
 				r := getRunner(ctx, t)
 
+				rec := recordSpans(t)
+
 				b, err := New(
 					ctx,
 					WithConfig(p),
@@ -83,6 +86,34 @@ func TestBuild_BuildPackage(t *testing.T) {
 						return
 					}
 					t.Fatalf("building package: %v", err)
+				}
+
+				var bp sdktrace.ReadOnlySpan
+				for _, s := range rec.Ended() {
+					if s.Name() == "BuildPackage" {
+						bp = s
+					}
+				}
+				if bp == nil {
+					t.Fatal("no BuildPackage span")
+				}
+				for _, name := range []string{"lintBuild", "licenseCheck", "generateSBOM"} {
+					n := 0
+					for _, s := range rec.Ended() {
+						if s.Name() != name {
+							continue
+						}
+						n++
+						if s.Parent().SpanID() != bp.SpanContext().SpanID() {
+							t.Errorf("%s: parent is not BuildPackage", name)
+						}
+						if len(s.Attributes()) != 0 {
+							t.Errorf("%s: has attributes", name)
+						}
+					}
+					if n != 1 {
+						t.Errorf("%s: %d spans, want 1", name, n)
+					}
 				}
 
 				t.Run("sbom correctness", func(t *testing.T) {

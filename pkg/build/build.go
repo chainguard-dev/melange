@@ -44,6 +44,8 @@ import (
 	"github.com/yookoala/realpath"
 	"github.com/zealic/xignore"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sys/unix"
 	"sigs.k8s.io/release-utils/version"
 
@@ -857,72 +859,8 @@ func (b *Build) BuildPackage(ctx context.Context) error {
 		}
 	}
 
-	// perform package linting
-	for _, lt := range linterQueue {
-		log.Infof("running package linters for %s", lt.pkgName)
-
-		// lint the in-memory filesystem which contains the correct mode bits, xattrs, etc.
-		fsys, err := apkofs.Sub(b.WorkspaceDirFS, filepath.Join(melangeOutputDirName, lt.pkgName))
-		if err != nil {
-			return fmt.Errorf("failed to return filesystem for workspace subtree: %w", err)
-		}
-
-		// Downgrade disabled checks from required to warn
-		require := slices.DeleteFunc(b.LintRequire, func(s string) bool {
-			return slices.Contains(lt.disabled, s)
-		})
-		warn := slices.CompactFunc(append(b.LintWarn, lt.disabled...), func(a, b string) bool {
-			return a == b
-		})
-
-		// Conditionally persist lint results based on flag
-		outDir := ""
-		if b.PersistLintResults {
-			outDir = b.OutDir
-		}
-
-		if err := linter.LintBuild(ctx, b.Configuration, lt.pkgName, require, warn, fsys, outDir, b.Arch.ToAPK()); err != nil {
-			return fmt.Errorf("unable to lint package %s: %w", lt.pkgName, err)
-		}
-	}
-
-	// Perform all license related linting and analysis
-	// Use shallow scan (deep=false) to check only the package's main license
-	if _, _, err := license.LicenseCheck(ctx, b.Configuration, b.WorkspaceDirFS, false); err != nil {
-		return fmt.Errorf("license check: %w", err)
-	}
-
-	// Get build config PURL for SBOM generation
-	buildConfigPURL, err := b.getBuildConfigPURL()
-	if err != nil {
-		return fmt.Errorf("getting PURL for build config: %w", err)
-	}
-
-	// Create a filesystem rooted at the melange-out directory for SBOM generation
-	outfs, err := apkofs.Sub(b.WorkspaceDirFS, melangeOutputDirName)
-	if err != nil {
-		return fmt.Errorf("creating SBOM filesystem: %w", err)
-	}
-
-	// Generate SBOMs post-build using the configured generator
-	genCtx := &sbom.GeneratorContext{
-		Configuration:   b.sbomConfiguration(),
-		WorkspaceDir:    b.WorkspaceDir,
-		OutputFS:        outfs,
-		SourceDateEpoch: b.SourceDateEpoch,
-		Namespace:       namespace,
-		Arch:            b.Arch.ToAPK(),
-		ConfigFile: &sbom.ConfigFile{
-			Path:          b.ConfigFile,
-			RepositoryURL: b.ConfigFileRepositoryURL,
-			Commit:        b.ConfigFileRepositoryCommit,
-			License:       b.ConfigFileLicense,
-			PURL:          buildConfigPURL,
-		},
-	}
-
-	if err := b.SBOMGenerator.GenerateSBOM(ctx, genCtx); err != nil {
-		return fmt.Errorf("generating SBOMs: %w", err)
+	if err := b.postBuildChecks(ctx, linterQueue, namespace); err != nil {
+		return err
 	}
 
 	// emit main package
@@ -1202,6 +1140,113 @@ func isValidPath(targetPath, baseDir string) error {
 // specialModeBits are the mode bits that Mkdir/MkdirAll cannot set, since
 // they take only permission bits.
 const specialModeBits = os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+// postBuildChecks runs the linters, the license check and SBOM generation,
+// in that order, and stops at the first failure.
+func (b *Build) postBuildChecks(ctx context.Context, linterQueue []linterTarget, namespace string) error {
+	if err := b.lintBuild(ctx, linterQueue); err != nil {
+		return err
+	}
+	if err := b.licenseCheck(ctx); err != nil {
+		return err
+	}
+	return b.generateSBOM(ctx, namespace)
+}
+
+// endSpan records err on span, if any, and ends it.
+func endSpan(span trace.Span, err error) {
+	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+}
+
+// lintBuild runs the package linters over every entry of linterQueue.
+func (b *Build) lintBuild(ctx context.Context, linterQueue []linterTarget) (err error) {
+	log := clog.FromContext(ctx)
+	ctx, span := otel.Tracer("melange").Start(ctx, "lintBuild")
+	defer func() { endSpan(span, err) }()
+
+	for _, lt := range linterQueue {
+		log.Infof("running package linters for %s", lt.pkgName)
+
+		// lint the in-memory filesystem which contains the correct mode bits, xattrs, etc.
+		fsys, err := apkofs.Sub(b.WorkspaceDirFS, filepath.Join(melangeOutputDirName, lt.pkgName))
+		if err != nil {
+			return fmt.Errorf("failed to return filesystem for workspace subtree: %w", err)
+		}
+
+		// Downgrade disabled checks from required to warn
+		require := slices.DeleteFunc(b.LintRequire, func(s string) bool {
+			return slices.Contains(lt.disabled, s)
+		})
+		warn := slices.CompactFunc(append(b.LintWarn, lt.disabled...), func(a, b string) bool {
+			return a == b
+		})
+
+		// Conditionally persist lint results based on flag
+		outDir := ""
+		if b.PersistLintResults {
+			outDir = b.OutDir
+		}
+
+		if err := linter.LintBuild(ctx, b.Configuration, lt.pkgName, require, warn, fsys, outDir, b.Arch.ToAPK()); err != nil {
+			return fmt.Errorf("unable to lint package %s: %w", lt.pkgName, err)
+		}
+	}
+	return nil
+}
+
+// licenseCheck performs all license related linting and analysis.
+func (b *Build) licenseCheck(ctx context.Context) (err error) {
+	ctx, span := otel.Tracer("melange").Start(ctx, "licenseCheck")
+	defer func() { endSpan(span, err) }()
+
+	// Use shallow scan (deep=false) to check only the package's main license
+	if _, _, err := license.LicenseCheck(ctx, b.Configuration, b.WorkspaceDirFS, false); err != nil {
+		return fmt.Errorf("license check: %w", err)
+	}
+	return nil
+}
+
+// generateSBOM generates SBOMs post-build using the configured generator.
+func (b *Build) generateSBOM(ctx context.Context, namespace string) (err error) {
+	ctx, span := otel.Tracer("melange").Start(ctx, "generateSBOM")
+	defer func() { endSpan(span, err) }()
+
+	// Get build config PURL for SBOM generation
+	buildConfigPURL, err := b.getBuildConfigPURL()
+	if err != nil {
+		return fmt.Errorf("getting PURL for build config: %w", err)
+	}
+
+	// Create a filesystem rooted at the melange-out directory for SBOM generation
+	outfs, err := apkofs.Sub(b.WorkspaceDirFS, melangeOutputDirName)
+	if err != nil {
+		return fmt.Errorf("creating SBOM filesystem: %w", err)
+	}
+
+	genCtx := &sbom.GeneratorContext{
+		Configuration:   b.sbomConfiguration(),
+		WorkspaceDir:    b.WorkspaceDir,
+		OutputFS:        outfs,
+		SourceDateEpoch: b.SourceDateEpoch,
+		Namespace:       namespace,
+		Arch:            b.Arch.ToAPK(),
+		ConfigFile: &sbom.ConfigFile{
+			Path:          b.ConfigFile,
+			RepositoryURL: b.ConfigFileRepositoryURL,
+			Commit:        b.ConfigFileRepositoryCommit,
+			License:       b.ConfigFileLicense,
+			PURL:          buildConfigPURL,
+		},
+	}
+
+	if err := b.SBOMGenerator.GenerateSBOM(ctx, genCtx); err != nil {
+		return fmt.Errorf("generating SBOMs: %w", err)
+	}
+	return nil
+}
 
 // retrieveWorkspace retrieves the workspace from the container and unpacks it
 // to the workspace directory. The workspace retrieved from the runner is in a

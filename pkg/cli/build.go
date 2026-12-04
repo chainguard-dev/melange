@@ -42,6 +42,9 @@ import (
 
 const BuiltinPipelineDir = "/usr/share/melange/pipelines"
 
+// tracePipelineStepsUsage is the help text of --trace-pipeline-steps on build and test.
+const tracePipelineStepsUsage = "add a pipelineStep span for each pipeline step that runs, with the step's uses and a SHA-256 hash of its compiled configuration; the hash compares equal only for the same recipe and melange version. Spans are recorded only in the --trace output of melange build or by a tracer provider the calling program installs; melange test has no --trace flag, so there this flag alone writes no trace output"
+
 // addBuildFlags registers all build command flags to the provided FlagSet using the BuildFlags struct
 func addBuildFlags(fs *pflag.FlagSet, flags *BuildFlags) {
 	fs.StringVar(&flags.BuildDate, "build-date", "", "date used for the timestamps of the files inside the image")
@@ -62,6 +65,7 @@ func addBuildFlags(fs *pflag.FlagSet, flags *BuildFlags) {
 	fs.StringVar(&flags.OutDir, "out-dir", "./packages/", "directory where packages will be output")
 	fs.BoolVar(&flags.SourcePackage, "source-package", false, "also emit a <package>-source companion carrying the resolved configuration, the source directory and every upstream artifact the build fetched (the source-package annotation overrides this per package)")
 	fs.StringSliceVar(&flags.StrictSourcesFromCache, "strict-sources-from-cache", nil, "step kinds (git-checkout) whose steps take their sources only from --cache-dir; the build fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)")
+	fs.BoolVar(&flags.TracePipelineSteps, "trace-pipeline-steps", false, tracePipelineStepsUsage)
 	fs.StringSliceVar(&flags.SourceCredentialExemptHosts, "source-credential-exempt-host", nil, "hosts whose Authorization, sent by a git checkout, the -source package does not record as credentials (hosts the caller supplies a credential for itself, such as a mirror of public upstreams); exact match")
 	fs.StringVar(&flags.SourceOutDir, "source-out-dir", "", "directory where -source companions will be output (default: --out-dir)")
 	fs.StringVar(&flags.DependencyLog, "dependency-log", "", "log dependencies to a specified file")
@@ -156,6 +160,8 @@ type BuildFlags struct {
 	// StrictSourcesFromCache lists the step kinds whose sources must come from
 	// the cache directory; see --strict-sources-from-cache.
 	StrictSourcesFromCache []string
+	// TracePipelineSteps adds a pipelineStep span per step; see --trace-pipeline-steps.
+	TracePipelineSteps bool
 	// SourceCredentialExemptHosts are hosts whose checkout Authorization the
 	// companion does not record.
 	SourceCredentialExemptHosts []string
@@ -226,6 +232,7 @@ func (flags *BuildFlags) BuildOptions(ctx context.Context, args ...string) ([]bu
 		build.WithOutDir(flags.OutDir),
 		build.WithSourcePackage(flags.SourcePackage),
 		build.WithStrictSourcesFromCache(flags.StrictSourcesFromCache),
+		build.WithTracePipelineSteps(flags.TracePipelineSteps),
 		build.WithSourceCredentialExemptHosts(flags.SourceCredentialExemptHosts),
 		build.WithSourceOutDir(flags.SourceOutDir),
 		build.WithExtraKeys(flags.ExtraKeys),

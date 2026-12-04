@@ -59,6 +59,8 @@ type Test struct {
 	// steps take their sources only from CacheDir, failing instead of reaching
 	// the network.
 	StrictSourcesFromCache []string
+	// TracePipelineSteps records a pipelineStep span for each step that runs.
+	TracePipelineSteps bool
 	// ExtraCACertificates are PEM files the test guest trusts on top of its
 	// own roots.
 	ExtraCACertificates []string
@@ -419,8 +421,8 @@ func (t *Test) TestPackage(ctx context.Context) error {
 }
 
 // newPipelineRunner returns the runner for the steps of one of this test's
-// pods, the package's or a subpackage's, passing --strict-sources-from-cache on so the
-// runner can keep it in force.
+// pods, the package's or a subpackage's, passing the test's step settings on to
+// the runner.
 func (t *Test) newPipelineRunner(cfg *container.Config) *pipelineRunner {
 	return &pipelineRunner{
 		interactive:   t.Interactive,
@@ -428,6 +430,7 @@ func (t *Test) newPipelineRunner(cfg *container.Config) *pipelineRunner {
 		config:        cfg,
 		runner:        t.Runner,
 		strictSources: t.StrictSourcesFromCache,
+		traceSteps:    t.TracePipelineSteps,
 	}
 }
 

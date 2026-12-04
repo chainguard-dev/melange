@@ -207,6 +207,15 @@ func WithStrictSourcesFromCache(kinds []string) Option {
 	}
 }
 
+// WithTracePipelineSteps records a pipelineStep span for each step that runs,
+// carrying melange.step.uses and melange.step.config_sha256.
+func WithTracePipelineSteps(enabled bool) Option {
+	return func(b *Build) error {
+		b.TracePipelineSteps = enabled
+		return nil
+	}
+}
+
 // WithSourceCredentialExemptHosts names hosts whose Authorization, sent by a
 // git checkout, the companion does not record as credentials: hosts the
 // caller supplies a credential for itself, such as a mirror of public

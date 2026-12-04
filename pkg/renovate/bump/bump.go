@@ -52,7 +52,7 @@ type Option func(cfg *BumpConfig) error
 // bump renovator.
 func WithTargetVersion(targetVersion string) Option {
 	return func(cfg *BumpConfig) error {
-		cfg.TargetVersion = targetVersion
+		cfg.TargetVersion = strings.TrimSpace(targetVersion)
 		return nil
 	}
 }
@@ -108,7 +108,7 @@ func New(ctx context.Context, opts ...Option) renovate.Renovator {
 			epochNode.Value = fmt.Sprintf("%d", epoch+1)
 		}
 
-		versionNode.Value = strings.TrimSpace(bcfg.TargetVersion)
+		versionNode.Value = bcfg.TargetVersion
 		versionNode.Style = yaml.DoubleQuotedStyle
 		versionNode.Tag = "!!str"
 

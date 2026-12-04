@@ -79,8 +79,9 @@ func TestInheritWorkdir(t *testing.T) {
 
 func TestCompileTest(t *testing.T) {
 	test := &Test{
-		Package: "main",
+		Package: "main-override=2.0.0-r0",
 		Configuration: config.Configuration{
+			Package: config.Package{Name: "main", Version: "1.2.3", Epoch: 4},
 			Test: &config.Test{
 				Environment: apko_types.ImageConfiguration{
 					Contents: apko_types.ImageContents{
@@ -115,11 +116,36 @@ func TestCompileTest(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if got, want := test.Configuration.Test.Environment.Contents.Packages, []string{"main", "main-base", "main-need"}; !slices.Equal(got, want) {
+	if got, want := test.Configuration.Test.Environment.Contents.Packages, []string{"main-base", "main-need", "main-override=2.0.0-r0"}; !slices.Equal(got, want) {
 		t.Errorf("main test packages: want %v, got %v", want, got)
 	}
 
 	if got, want := test.Configuration.Subpackages[0].Test.Environment.Contents.Packages, []string{"subpackage", "subpackage-base", "subpackage-need"}; !slices.Equal(got, want) {
+		t.Errorf("subpackage test packages: want %v, got %v", want, got)
+	}
+}
+
+func TestCompileTestDefaultPackage(t *testing.T) {
+	test := &Test{
+		Configuration: config.Configuration{
+			Package: config.Package{Name: "main", Version: "1.2.3", Epoch: 4},
+			Test:    &config.Test{},
+			Subpackages: []config.Subpackage{{
+				Name: "subpackage",
+				Test: &config.Test{},
+			}},
+		},
+	}
+
+	if err := test.Compile(context.Background()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got, want := test.Configuration.Test.Environment.Contents.Packages, []string{"main=1.2.3-r4"}; !slices.Equal(got, want) {
+		t.Errorf("main test packages: want %v, got %v", want, got)
+	}
+
+	if got, want := test.Configuration.Subpackages[0].Test.Environment.Contents.Packages, []string{"subpackage=1.2.3-r4"}; !slices.Equal(got, want) {
 		t.Errorf("subpackage test packages: want %v, got %v", want, got)
 	}
 }

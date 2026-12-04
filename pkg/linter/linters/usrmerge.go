@@ -51,9 +51,13 @@ func UsrmergeLinter(ctx context.Context, _ *config.Configuration, _ string, fsys
 			return filepath.SkipDir
 		}
 
-		// If it's not a directory of interest just skip the whole tree
+		// If it's not a directory of interest just skip the whole tree.
+		// SkipDir on a file would skip the rest of its parent directory.
 		if path != "." && path != "usr" && !pathInDir(path, dirs...) {
-			return filepath.SkipDir
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 
 		if slices.Contains(dirs, path) {

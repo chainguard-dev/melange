@@ -117,6 +117,8 @@ type Build struct {
 	// steps take their sources only from CacheDir, failing instead of reaching
 	// the network.
 	StrictSourcesFromCache []string
+	// TracePipelineSteps records a pipelineStep span for each step that runs.
+	TracePipelineSteps bool
 	// SourceOutDir, when set, receives the companion instead of OutDir, so it
 	// can be published to a repository of its own.
 	SourceOutDir string
@@ -1025,7 +1027,7 @@ func runAsGID(accts apko_types.ImageAccounts) string {
 }
 
 // newPipelineRunner returns the runner for the steps of one of this build's
-// pods, passing --strict-sources-from-cache on so the runner can keep it in force.
+// pods, passing the build's step settings on to the runner.
 func (b *Build) newPipelineRunner(cfg *container.Config) *pipelineRunner {
 	return &pipelineRunner{
 		interactive:   b.Interactive,
@@ -1033,6 +1035,7 @@ func (b *Build) newPipelineRunner(cfg *container.Config) *pipelineRunner {
 		config:        cfg,
 		runner:        b.Runner,
 		strictSources: b.StrictSourcesFromCache,
+		traceSteps:    b.TracePipelineSteps,
 	}
 }
 

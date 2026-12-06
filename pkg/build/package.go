@@ -201,6 +201,9 @@ replaces = {{ $dep }}
 {{- range $dep := .Dependencies.Vendored }}
 # vendored = {{ $dep }}
 {{- end }}
+{{- range $dep := .Dependencies.Discarded }}
+# discarded = {{ $dep }}
+{{- end }}
 {{- if .Dependencies.ProviderPriority }}
 provider_priority = {{ .Dependencies.ProviderPriority }}
 {{- end }}
@@ -323,6 +326,20 @@ func (pc *PackageBuild) generateControlSection(ctx context.Context) ([]byte, err
 	return buf.Bytes(), nil
 }
 
+// discardedDeps returns the runtime dependencies that SCA generated and
+// no-depends left out, minus the ones the package provides or vendors itself
+// and the ones its configuration declares by the same name. A declared
+// package name that would pull in one of them can't be resolved during the
+// build, so those stay in the list.
+func discardedDeps(discarded, vendored []string, deps config.Dependencies) []string {
+	out := removeSelfProvidedDeps(discarded, vendored)
+	out = removeSelfProvidedDeps(out, deps.Provides)
+	out = slices.DeleteFunc(out, func(d string) bool {
+		return slices.Contains(deps.Runtime, d)
+	})
+	return slices.Compact(slices.Sorted(slices.Values(out)))
+}
+
 // removeSelfProvidedDeps removes dependencies which are provided by the package itself.
 func removeSelfProvidedDeps(runtimeDeps, providedDeps []string) []string {
 	providedDepsMap := map[string]bool{}
@@ -390,6 +407,9 @@ func (pc *PackageBuild) GenerateDependencies(ctx context.Context, hdl sca.SCAHan
 
 	// Sets .PKGINFO `# vendored = ...` comments; does not affect resolution.
 	pc.Dependencies.Vendored = slices.Compact(slices.Sorted(slices.Values(generated.Vendored)))
+
+	// Sets .PKGINFO `# discarded = ...` comments; does not affect resolution.
+	pc.Dependencies.Discarded = discardedDeps(generated.Discarded, generated.Vendored, pc.Dependencies)
 
 	pc.Dependencies.Summarize(ctx)
 

@@ -1328,6 +1328,7 @@ func Analyze(ctx context.Context, hdl SCAHandle, generated *config.Dependencies)
 	}
 
 	if hdl.Options().NoDepends {
+		generated.Discarded = generated.Runtime
 		generated.Runtime = nil
 	}
 

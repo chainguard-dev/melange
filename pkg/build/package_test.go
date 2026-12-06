@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +86,70 @@ func Test_discardedDeps(t *testing.T) {
 	require.Equal(t, want, got)
 
 	require.Empty(t, discardedDeps(nil, nil, deps))
+}
+
+// GenerateDependencies on a no-depends package keeps Runtime to what the
+// recipe declares and writes the rest of what SCA found as `# discarded`
+// lines, minus self-provided and declared deps.
+func Test_GenerateDependencies_NoDependsDiscarded(t *testing.T) {
+	ctx := t.Context()
+	pc := &PackageBuild{
+		Build: &Build{
+			SourceDateEpoch: time.Unix(0, 0),
+			WorkspaceDir:    t.TempDir(),
+			Configuration:   &config.Configuration{},
+		},
+		Origin:       &config.Package{Name: "libcap", Version: "2.69"},
+		PackageName:  "libcap",
+		Arch:         "aarch64",
+		Options:      &config.PackageOption{NoDepends: true},
+		Dependencies: config.Dependencies{Runtime: []string{"so:libc.so.6"}},
+	}
+	extractAPK(t, filepath.Join("..", "sca", "testdata", "libcap-2.69-r0.apk"), pc.WorkspaceSubdir())
+	pc.Build.WorkspaceDirFS = apkofs.DirFS(ctx, pc.Build.WorkspaceDir)
+
+	require.NoError(t, pc.GenerateDependencies(ctx, &SCABuildInterface{PackageBuild: pc}))
+	require.Equal(t, []string{"so:libc.so.6"}, pc.Dependencies.Runtime)
+	require.Equal(t, []string{"so:ld-linux-aarch64.so.1"}, pc.Dependencies.Discarded)
+
+	var buf bytes.Buffer
+	require.NoError(t, pc.GenerateControlData(&buf))
+	require.Contains(t, buf.String(), "depend = so:libc.so.6\n")
+	require.Contains(t, buf.String(), "# discarded = so:ld-linux-aarch64.so.1\n")
+	require.NotContains(t, buf.String(), "# discarded = so:libc.so.6")
+	require.NotContains(t, buf.String(), "# discarded = so:libcap.so.2")
+}
+
+// extractAPK writes the regular files and symlinks of an apk under dir,
+// skipping its control files.
+func extractAPK(t *testing.T, apk, dir string) {
+	t.Helper()
+	f, err := os.Open(apk)
+	require.NoError(t, err)
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	require.NoError(t, err)
+	tr := tar.NewReader(zr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		require.NoError(t, err)
+		if strings.HasPrefix(hdr.Name, ".") {
+			continue
+		}
+		dst := filepath.Join(dir, hdr.Name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o755))
+		switch hdr.Typeflag {
+		case tar.TypeReg:
+			b, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(dst, b, hdr.FileInfo().Mode().Perm()))
+		case tar.TypeSymlink:
+			require.NoError(t, os.Symlink(hdr.Linkname, dst))
+		}
+	}
 }
 
 func Test_GenerateControlData(t *testing.T) {

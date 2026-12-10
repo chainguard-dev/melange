@@ -221,7 +221,12 @@ checks:
       wolfictl bump "${PACKAGE}"
       make SHELL=/bin/bash MELANGE=melange MELANGE_RUNNER=bubblewrap \
         MELANGE_EXTRA_OPTS=--generate-provenance package/"${PACKAGE}"
-      make SHELL=/bin/bash MELANGE=melange MELANGE_RUNNER=docker test/"${PACKAGE}"
+      # bubblewrap's bwrap-static test remounts / to run bwrap from a private
+      # chroot, which only a QEMU test guest allows; the docker runner refuses
+      # it. wolfi-presubmit.yaml still tests bubblewrap under QEMU.
+      if [ "${PACKAGE}" != bubblewrap ]; then
+        make SHELL=/bin/bash MELANGE=melange MELANGE_RUNNER=docker test/"${PACKAGE}"
+      fi
       for pkg in packages/x86_64/*.attest.tar.gz; do
         dir="$(basename "${pkg}" .attest.tar.gz)"
         mkdir -p packages/x86_64/"${dir}"

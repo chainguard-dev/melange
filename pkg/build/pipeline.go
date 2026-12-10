@@ -15,8 +15,12 @@
 package build
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -28,6 +32,9 @@ import (
 
 	apkoTypes "chainguard.dev/apko/pkg/build/types"
 	"github.com/chainguard-dev/clog"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"chainguard.dev/melange/pkg/cond"
 	"chainguard.dev/melange/pkg/config"
@@ -216,15 +223,33 @@ type pipelineRunner struct {
 	// can lower them. Steps of other kinds keep the value they would otherwise
 	// have.
 	strictSources []string
+
+	// traceSteps makes runPipeline record a pipelineStep span per step.
+	traceSteps bool
 }
 
 // runPipeline runs pipeline and its children. inStrict is set for the children
-// of a step that is strict, which are part of it.
-func (r *pipelineRunner) runPipeline(ctx context.Context, pipeline *config.Pipeline, inStrict bool) (bool, error) {
+// of a step that is strict, which are part of it. parentEnv is the environment
+// of the parent step, nil for a top-level step. runPipeline never writes to
+// pipeline, so the step's compiled configuration can be hashed unchanged.
+func (r *pipelineRunner) runPipeline(ctx context.Context, pipeline *config.Pipeline, parentEnv map[string]string, inStrict bool) (ran bool, err error) {
 	log := clog.FromContext(ctx)
 
 	if result, err := shouldRun(pipeline.If); !result {
 		return result, err
+	}
+
+	if r.traceSteps {
+		attrs := []attribute.KeyValue{attribute.String("melange.step.uses", cmp.Or(pipeline.Uses, "runs"))}
+		if raw, merr := json.Marshal(pipeline); merr != nil {
+			log.Warnf("unable to hash step configuration: %v", merr)
+		} else {
+			sum := sha256.Sum256(raw)
+			attrs = append(attrs, attribute.String("melange.step.config_sha256", hex.EncodeToString(sum[:])))
+		}
+		var span trace.Span
+		ctx, span = otel.Tracer("melange").Start(ctx, "pipelineStep", trace.WithAttributes(attrs...))
+		defer func() { endSpan(span, err) }()
 	}
 
 	debugOption := ' '
@@ -238,6 +263,7 @@ func (r *pipelineRunner) runPipeline(ctx context.Context, pipeline *config.Pipel
 		"PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin",
 	}
 
+	maps.Copy(envOverride, parentEnv)
 	maps.Copy(envOverride, pipeline.Environment)
 	strict := inStrict || strictStep(r.strictSources, pipeline.Uses) != ""
 	if strict {
@@ -275,12 +301,8 @@ func (r *pipelineRunner) runPipeline(ctx context.Context, pipeline *config.Pipel
 
 	steps := 0
 
-	for _, p := range pipeline.Pipeline {
-		// Merge nested pipeline environment with parent environment
-		mergedEnv := maps.Clone(envOverride)
-		maps.Copy(mergedEnv, p.Environment)
-		p.Environment = mergedEnv
-		if ran, err := r.runPipeline(ctx, &p, strict); err != nil {
+	for i := range pipeline.Pipeline {
+		if ran, err := r.runPipeline(ctx, &pipeline.Pipeline[i], envOverride, strict); err != nil {
 			return false, fmt.Errorf("unable to run pipeline: %w", err)
 		} else if ran {
 			steps++
@@ -358,7 +380,7 @@ func (r *pipelineRunner) maybeDebug(ctx context.Context, fragment string, envOve
 
 func (r *pipelineRunner) runPipelines(ctx context.Context, pipelines []config.Pipeline) error {
 	for _, p := range pipelines {
-		if _, err := r.runPipeline(ctx, &p, false); err != nil {
+		if _, err := r.runPipeline(ctx, &p, nil, false); err != nil {
 			return fmt.Errorf("unable to run pipeline: %w", err)
 		}
 	}

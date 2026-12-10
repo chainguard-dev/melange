@@ -53,6 +53,7 @@ melange test [flags]
       --test-option strings                 build options to enable
       --test-package-append strings         extra packages to install for each of the test environments
       --timeout duration                    default timeout for tests
+      --trace-pipeline-steps[=true|false]   add a pipelineStep span for each pipeline step that runs, with the step's uses and a SHA-256 hash of its compiled configuration; the hash compares equal only for the same recipe and melange version. Spans are recorded only in the --trace output of melange build or by a tracer provider the calling program installs; melange test has no --trace flag, so there this flag alone writes no trace output
       --workspace-dir string                directory used for the workspace at /home/build
 ```
 

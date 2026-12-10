@@ -60,10 +60,13 @@ checks:
       restores git checkouts from the companion, refuses tampered ones, and
       builds with --strict-sources-from-cache=git-checkout on an empty and
       on the intact cache, and are rebuilt from their companions with
-      --strict-sources-from-cache=git-checkout. The builds fetch their
-      sources upstream, trusting the guest's egress CA through
-      MELANGE_EXTRA_CA_CERTS, which melange build and melange rebuild both
-      read.
+      --strict-sources-from-cache=git-checkout. gnu-hello.yaml (a fetch) runs
+      e2e-tests/source-package-fetch-restore-test, strict fetch builds on an
+      empty, an intact and a byte-swapped cache, and is rebuilt from its
+      companion with --strict-sources-from-cache=fetch. The
+      builds fetch their sources upstream, trusting the guest's egress CA
+      through MELANGE_EXTRA_CA_CERTS, which melange build and melange rebuild
+      both read.
     environment:
       packages:
         - go-1.27~1.27 # go.mod's go directive; GOTOOLCHAIN=local refuses an older one
@@ -138,6 +141,11 @@ checks:
         MELANGE=./melange ./e2e-tests/source-package-restore-test "${CFG}" "${companion}"
         ./melange rebuild ./packages-source/x86_64/*.apk --source-package "${companion}" --strict-sources-from-cache=git-checkout --out-dir=./rebuilt-strict > rebuild-strict.log 2>&1 || { cat rebuild-strict.log; exit 1; }
         grep -q "in cache; restoring instead of cloning" rebuild-strict.log || { cat rebuild-strict.log; echo "strict rebuild did not restore from the companion cache"; exit 1; }
+      fi
+      if [ "${CFG}" = examples/gnu-hello.yaml ]; then
+        MELANGE=./melange ./e2e-tests/source-package-fetch-restore-test "${CFG}" "${companion}"
+        ./melange rebuild ./packages-source/x86_64/*.apk --source-package "${companion}" --strict-sources-from-cache=fetch --out-dir=./rebuilt-strict-fetch > rebuild-strict-fetch.log 2>&1 || { cat rebuild-strict-fetch.log; exit 1; }
+        grep -q "fetch: found .* in cache" rebuild-strict-fetch.log || { cat rebuild-strict-fetch.log; echo "strict fetch rebuild did not find the artifact in the cache"; exit 1; }
       fi
 
   wolfi-packages:

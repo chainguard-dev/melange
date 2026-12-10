@@ -397,6 +397,57 @@ func Test_stripComments(t *testing.T) {
 	}
 }
 
+// TestCompileSubpackageIf checks that Compile substitutes a subpackage's if:
+// in the configuration, which is what BuildPackage and TestPackage filter on.
+func TestCompileSubpackageIf(t *testing.T) {
+	for _, tc := range []struct {
+		arch string
+		want bool
+	}{
+		{arch: "x86_64", want: true},
+		{arch: "aarch64", want: false},
+	} {
+		t.Run(tc.arch, func(t *testing.T) {
+			subpackages := func() []config.Subpackage {
+				return []config.Subpackage{{
+					Name: "x86-only",
+					If:   "${{build.arch}} == 'x86_64'",
+				}}
+			}
+
+			build := &Build{
+				Arch:          apko_types.ParseArchitecture(tc.arch),
+				Configuration: &config.Configuration{Subpackages: subpackages()},
+			}
+			if err := build.Compile(context.Background()); err != nil {
+				t.Fatalf("Build.Compile: %v", err)
+			}
+			got, err := shouldRun(build.Configuration.Subpackages[0].If)
+			if err != nil {
+				t.Fatalf("Build: shouldRun(%q): %v", build.Configuration.Subpackages[0].If, err)
+			}
+			if got != tc.want {
+				t.Errorf("Build: shouldRun(%q): got = %v, wanted = %v", build.Configuration.Subpackages[0].If, got, tc.want)
+			}
+
+			test := &Test{
+				Arch:          apko_types.ParseArchitecture(tc.arch),
+				Configuration: config.Configuration{Subpackages: subpackages()},
+			}
+			if err := test.Compile(context.Background()); err != nil {
+				t.Fatalf("Test.Compile: %v", err)
+			}
+			got, err = shouldRun(test.Configuration.Subpackages[0].If)
+			if err != nil {
+				t.Fatalf("Test: shouldRun(%q): %v", test.Configuration.Subpackages[0].If, err)
+			}
+			if got != tc.want {
+				t.Errorf("Test: shouldRun(%q): got = %v, wanted = %v", test.Configuration.Subpackages[0].If, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCompileFinalize(t *testing.T) {
 	build := &Build{
 		Configuration: &config.Configuration{

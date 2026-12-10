@@ -90,6 +90,8 @@ func (t *Test) Compile(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("mutating subpackage if: %w", err)
 			}
+			// sp is a copy; the subpackage filter in Test reads the configuration.
+			cfg.Subpackages[i].If = sp.If
 		}
 
 		// We want to evaluate this but not accumulate its deps.
@@ -183,6 +185,9 @@ func (b *Build) Compile(ctx context.Context, opts ...CompileOption) error {
 			if err != nil {
 				return fmt.Errorf("mutating subpackage %q, if: %w", sp.Name, err)
 			}
+			// sp is a copy; the subpackage filter in BuildPackage reads the
+			// configuration.
+			cfg.Subpackages[i].If = sp.If
 		}
 
 		if err := c.CompilePipelines(ctx, sm, sp.Pipeline); err != nil {

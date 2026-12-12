@@ -120,6 +120,29 @@ func Test_GenerateDependencies_NoDependsDiscarded(t *testing.T) {
 	require.NotContains(t, buf.String(), "# discarded = so:libcap.so.2")
 }
 
+// The -source companion is not analysed for dependencies, so it records no
+// discarded ones, though it sets no-depends.
+func Test_GenerateDependencies_SourceCompanionNoDiscarded(t *testing.T) {
+	ctx := t.Context()
+	pc := &PackageBuild{
+		Build: &Build{
+			SourceDateEpoch: time.Unix(0, 0),
+			WorkspaceDir:    t.TempDir(),
+			Configuration:   &config.Configuration{},
+		},
+		Origin:          &config.Package{Name: "libcap", Version: "2.69"},
+		PackageName:     "libcap",
+		Arch:            "aarch64",
+		Options:         &config.PackageOption{NoProvides: true, NoDepends: true, NoCommands: true},
+		sourceCompanion: true,
+	}
+	extractAPK(t, filepath.Join("..", "sca", "testdata", "libcap-2.69-r0.apk"), pc.WorkspaceSubdir())
+	pc.Build.WorkspaceDirFS = apkofs.DirFS(ctx, pc.Build.WorkspaceDir)
+
+	require.NoError(t, pc.GenerateDependencies(ctx, &SCABuildInterface{PackageBuild: pc}))
+	require.Empty(t, pc.Dependencies.Discarded)
+}
+
 // extractAPK writes the regular files and symlinks of an apk under dir,
 // skipping its control files.
 func extractAPK(t *testing.T, apk, dir string) {

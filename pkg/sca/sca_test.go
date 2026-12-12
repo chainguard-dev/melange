@@ -179,33 +179,49 @@ func TestExecableSharedObjects(t *testing.T) {
 }
 
 func TestNoDependsKeepsDiscarded(t *testing.T) {
-	ctx := slogtest.Context(t)
-	th := handleFromApk(ctx, t, "libcap-2.69-r0.apk", "libcap.yaml")
-	defer th.exp.Close()
-	th.cfg.Package.Options = &config.PackageOption{NoDepends: true}
-
-	got := config.Dependencies{}
-	if err := Analyze(ctx, th, &got); err != nil {
-		t.Fatal(err)
-	}
-
-	// no-depends empties Runtime and keeps what it would have held.
-	want := config.Dependencies{
-		Provides: []string{
+	for _, tc := range []struct {
+		name     string
+		options  config.PackageOption
+		provides []string
+	}{{
+		name:    "no-depends",
+		options: config.PackageOption{NoDepends: true},
+		provides: []string{
 			"so-ver:libcap.so.2=2.69-r0",
 			"so-ver:libpsx.so.2=2.69-r0",
 			"so:libcap.so.2=2",
 			"so:libpsx.so.2=2",
 		},
-		Discarded: []string{
-			"so:ld-linux-aarch64.so.1",
-			"so:libc.so.6",
-			"so:libcap.so.2",
-			"so:libpsx.so.2",
-		},
-	}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("Analyze(): (-want, +got):\n%s", diff)
+	}, {
+		// no-provides clears Provides, but the package's own libraries
+		// still stay out of Discarded.
+		name:    "no-depends and no-provides",
+		options: config.PackageOption{NoDepends: true, NoProvides: true},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := slogtest.Context(t)
+			th := handleFromApk(ctx, t, "libcap-2.69-r0.apk", "libcap.yaml")
+			defer th.exp.Close()
+			th.cfg.Package.Options = &tc.options
+
+			got := config.Dependencies{}
+			if err := Analyze(ctx, th, &got); err != nil {
+				t.Fatal(err)
+			}
+
+			// no-depends empties Runtime and keeps what it would have
+			// held, minus what the package provides itself.
+			want := config.Dependencies{
+				Provides: tc.provides,
+				Discarded: []string{
+					"so:ld-linux-aarch64.so.1",
+					"so:libc.so.6",
+				},
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("Analyze(): (-want, +got):\n%s", diff)
+			}
+		})
 	}
 }
 

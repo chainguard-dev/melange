@@ -73,6 +73,10 @@ type PackageBuild struct {
 	Description   string
 	URL           string
 	Commit        string
+
+	// sourceCompanion marks the -source companion, which is not analysed
+	// for dependencies, so it records no discarded ones either.
+	sourceCompanion bool
 }
 
 func pkgFromSub(sub *config.Subpackage) *config.Package {
@@ -102,12 +106,12 @@ func encodeConfiguration(cfg *config.Configuration) ([]byte, error) {
 }
 
 func (b *Build) Emit(ctx context.Context, pkg *config.Package) error {
-	return b.emitTo(ctx, pkg, b.OutDir)
+	return b.emitTo(ctx, pkg, b.OutDir, false)
 }
 
 // emitTo writes pkg's APK beneath outDir/<arch>. The -source companion may be
 // routed to a directory of its own, so it can be published to its own repo.
-func (b *Build) emitTo(ctx context.Context, pkg *config.Package, outDir string) error {
+func (b *Build) emitTo(ctx context.Context, pkg *config.Package, outDir string, sourceCompanion bool) error {
 	b.End = time.Now()
 	pc := PackageBuild{
 		Build:        b,
@@ -122,6 +126,8 @@ func (b *Build) emitTo(ctx context.Context, pkg *config.Package, outDir string) 
 		Description:  pkg.Description,
 		URL:          pkg.URL,
 		Commit:       pkg.Commit,
+
+		sourceCompanion: sourceCompanion,
 	}
 
 	if !b.StripOriginName {
@@ -409,7 +415,9 @@ func (pc *PackageBuild) GenerateDependencies(ctx context.Context, hdl sca.SCAHan
 	pc.Dependencies.Vendored = slices.Compact(slices.Sorted(slices.Values(generated.Vendored)))
 
 	// Sets .PKGINFO `# discarded = ...` comments; does not affect resolution.
-	pc.Dependencies.Discarded = discardedDeps(generated.Discarded, generated.Vendored, pc.Dependencies)
+	if !pc.sourceCompanion {
+		pc.Dependencies.Discarded = discardedDeps(generated.Discarded, generated.Vendored, pc.Dependencies)
+	}
 
 	pc.Dependencies.Summarize(ctx)
 

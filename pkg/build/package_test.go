@@ -72,17 +72,20 @@ func Test_discardedDeps(t *testing.T) {
 		"so:libfoo.so.1",
 		"so:libssl.so.3",
 		"so:libvendored.so.2",
+		"so-ver:libbar.so.2>=2.0-r1",
+		"so-ver:libfoo.so.1>=1.0-r0",
 	}
 	vendored := []string{"so:libvendored.so.2=2"}
 	deps := config.Dependencies{
 		// Declared by name: covered. Declared as a package: still listed,
 		// since the build can't tell what openssl-3 provides.
 		Runtime:  []string{"glibc", "so:libc.so.6", "openssl-3"},
-		Provides: []string{"so:libfoo.so.1=1"},
+		Provides: []string{"so:libfoo.so.1=1", "so-ver:libfoo.so.1=1.0-r0"},
 	}
 
+	// The package's own so-ver: dep is dropped; another keeps its version.
 	got := discardedDeps(discarded, vendored, deps)
-	want := []string{"so:ld-linux-x86-64.so.2", "so:libcrypto.so.3", "so:libssl.so.3"}
+	want := []string{"so-ver:libbar.so.2>=2.0-r1", "so:ld-linux-x86-64.so.2", "so:libcrypto.so.3", "so:libssl.so.3"}
 	require.Equal(t, want, got)
 
 	require.Empty(t, discardedDeps(nil, nil, deps))

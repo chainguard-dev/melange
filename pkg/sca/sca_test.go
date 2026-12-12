@@ -607,3 +607,19 @@ func TestMsftToolsetSupportsLibcrypto4(t *testing.T) {
 		}
 	}
 }
+
+func TestWithoutProvided(t *testing.T) {
+	deps := []string{
+		"so-ver:libbar.so.2>=2.0-r1",
+		"so-ver:libfoo.so.1>=1.0-r0",
+		"so:libc.so.6",
+		"so:libfoo.so.1",
+	}
+	provides := []string{"so-ver:libfoo.so.1=1.0-r0", "so:libfoo.so.1=1"}
+
+	// Versions are ignored when matching and kept on what remains.
+	want := []string{"so-ver:libbar.so.2>=2.0-r1", "so:libc.so.6"}
+	if diff := cmp.Diff(want, WithoutProvided(deps, provides)); diff != "" {
+		t.Errorf("WithoutProvided(): (-want, +got):\n%s", diff)
+	}
+}

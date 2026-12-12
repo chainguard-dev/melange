@@ -338,8 +338,8 @@ func (pc *PackageBuild) generateControlSection(ctx context.Context) ([]byte, err
 // package name that would pull in one of them can't be resolved during the
 // build, so those stay in the list.
 func discardedDeps(discarded, vendored []string, deps config.Dependencies) []string {
-	out := removeSelfProvidedDeps(discarded, vendored)
-	out = removeSelfProvidedDeps(out, deps.Provides)
+	out := sca.WithoutProvided(discarded, vendored)
+	out = sca.WithoutProvided(out, deps.Provides)
 	out = slices.DeleteFunc(out, func(d string) bool {
 		return slices.Contains(deps.Runtime, d)
 	})

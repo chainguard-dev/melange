@@ -1330,7 +1330,7 @@ func Analyze(ctx context.Context, hdl SCAHandle, generated *config.Dependencies)
 	if hdl.Options().NoDepends {
 		// Filter against the generated provides here, before no-provides
 		// clears them, so a package never lists its own libraries.
-		generated.Discarded = withoutProvided(generated.Runtime, generated.Provides)
+		generated.Discarded = WithoutProvided(generated.Runtime, generated.Provides)
 		generated.Runtime = nil
 	}
 
@@ -1341,16 +1341,21 @@ func Analyze(ctx context.Context, hdl SCAHandle, generated *config.Dependencies)
 	return nil
 }
 
-// withoutProvided returns deps minus the ones whose name, ignoring any
-// version after "=", is among provides.
-func withoutProvided(deps, provides []string) []string {
+// WithoutProvided returns deps, unchanged, minus the ones whose name is
+// among provides. Names are compared without versions: a dependency's
+// ">=<ver>" or "=<ver>" and a provide's "=<ver>".
+func WithoutProvided(deps, provides []string) []string {
 	names := make(map[string]bool, len(provides))
 	for _, p := range provides {
-		name, _, _ := strings.Cut(p, "=")
-		names[name] = true
+		names[depName(p)] = true
 	}
 	return slices.DeleteFunc(slices.Clone(deps), func(d string) bool {
-		name, _, _ := strings.Cut(d, "=")
-		return names[name]
+		return names[depName(d)]
 	})
+}
+
+func depName(d string) string {
+	name, _, _ := strings.Cut(d, ">=")
+	name, _, _ = strings.Cut(name, "=")
+	return name
 }

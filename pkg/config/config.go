@@ -1288,6 +1288,10 @@ type Dependencies struct {
 	// List of self-provided dependencies found outside of lib directories
 	// ("lib", "usr/lib", "lib64", or "usr/lib64").
 	Vendored []string `json:"-" yaml:"-"`
+
+	// Runtime dependencies that SCA generated but that no-depends left out.
+	// Not declared by the recipe, so they don't affect resolution.
+	Discarded []string `json:"-" yaml:"-"`
 }
 
 type ConfigurationParsingOption func(*configOptions)
@@ -2164,6 +2168,14 @@ func (dep *Dependencies) Summarize(ctx context.Context) {
 		log.Info("  provides:")
 
 		for _, dep := range dep.Provides {
+			log.Info("    " + dep)
+		}
+	}
+
+	if len(dep.Discarded) > 0 {
+		log.Info("  discarded by no-depends:")
+
+		for _, dep := range dep.Discarded {
 			log.Info("    " + dep)
 		}
 	}

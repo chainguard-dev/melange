@@ -16,6 +16,7 @@ package build
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 	"time"
@@ -137,6 +138,18 @@ func WithPipelineDir(pipelineDir string) Option {
 		if pipelineDir != "" {
 			b.PipelineDirs = append(b.PipelineDirs, pipelineDir)
 		}
+		return nil
+	}
+}
+
+// WithPipelineFS resolves the pipeline directories inside fsys rather than on
+// the host file system. Each directory is cleaned first, so "./pipelines"
+// names "pipelines". One that is still not a path fs.ValidPath accepts, such
+// as an absolute path, is skipped like a directory that does not exist.
+// Definitions not found there still come from the ones built into melange.
+func WithPipelineFS(fsys fs.FS) Option {
+	return func(b *Build) error {
+		b.PipelineFS = fsys
 		return nil
 	}
 }

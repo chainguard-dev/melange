@@ -99,7 +99,10 @@ type Build struct {
 	WorkspaceIgnore string
 	GuestFS         apkofs.FullFS
 	// Ordered directories where to find 'uses' pipelines.
-	PipelineDirs      []string
+	PipelineDirs []string
+	// PipelineFS, when set, is where PipelineDirs are resolved instead of
+	// the host file system. See WithPipelineFS.
+	PipelineFS        fs.FS
 	SourceDir         string
 	SigningKey        string
 	SigningPassphrase string

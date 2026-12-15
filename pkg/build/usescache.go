@@ -78,19 +78,30 @@ func usesDocument(pipelineDirs []string, uses string, load func() ([]byte, error
 		return nil, err
 	}
 
+	doc, err := parseUses(uses, data)
+	if err != nil {
+		return nil, err
+	}
+
+	// An empty definition is recorded too, so it is not read again.
+	usesCache.Store(key, doc)
+
+	return doc, nil
+}
+
+// parseUses parses the pipeline definition data that uses names.
+//
+// An empty definition parses to a document with no content, which Decode
+// rejects, so it is returned as nil for the caller to skip.
+func parseUses(uses string, data []byte) (*yaml.Node, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("unable to parse pipeline %q: %w", uses, err)
 	}
 
-	// An empty definition parses to a document with no content, which Decode
-	// rejects. Record it so it is not read again, and let the caller skip it.
 	if doc.Kind == 0 || (doc.Kind == yaml.DocumentNode && len(doc.Content) == 0) {
-		usesCache.Store(key, (*yaml.Node)(nil))
 		return nil, nil
 	}
-
-	usesCache.Store(key, &doc)
 
 	return &doc, nil
 }

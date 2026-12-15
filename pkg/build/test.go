@@ -48,7 +48,10 @@ type Test struct {
 	WorkspaceDir    string
 	WorkspaceIgnore string
 	// Ordered directories where to find 'uses' pipelines.
-	PipelineDirs      []string
+	PipelineDirs []string
+	// PipelineFS, when set, is where PipelineDirs are resolved instead of
+	// the host file system. See WithTestPipelineFS.
+	PipelineFS        fs.FS
 	SourceDir         string
 	Remove            bool
 	Arch              apko_types.Architecture

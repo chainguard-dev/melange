@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -70,6 +72,7 @@ func (t *Test) Compile(ctx context.Context) error {
 	// build pipelines, which a test never runs.
 	ignore := &Compiled{
 		PipelineDirs: t.PipelineDirs,
+		PipelineFS:   t.PipelineFS,
 	}
 	kinds, err := normalizeStrictSources(t.StrictSourcesFromCache)
 	if err != nil {
@@ -101,7 +104,7 @@ func (t *Test) Compile(ctx context.Context) error {
 			continue
 		}
 
-		test := newCompiled(t.PipelineDirs, opts)
+		test := newCompiled(t.PipelineDirs, t.PipelineFS, opts)
 
 		te := &cfg.Subpackages[i].Test.Environment.Contents
 
@@ -124,7 +127,7 @@ func (t *Test) Compile(ctx context.Context) error {
 	}
 
 	if cfg.Test != nil {
-		test := newCompiled(t.PipelineDirs, opts)
+		test := newCompiled(t.PipelineDirs, t.PipelineFS, opts)
 
 		te := &t.Configuration.Test.Environment.Contents
 
@@ -165,7 +168,7 @@ func (b *Build) Compile(ctx context.Context, opts ...CompileOption) error {
 		return err
 	}
 
-	c := newCompiled(b.PipelineDirs, opts)
+	c := newCompiled(b.PipelineDirs, b.PipelineFS, opts)
 
 	if err := c.CompilePipelines(ctx, sm, cfg.Pipeline); err != nil {
 		return fmt.Errorf("compiling %q pipelines: %w", cfg.Package.Name, err)
@@ -193,7 +196,7 @@ func (b *Build) Compile(ctx context.Context, opts ...CompileOption) error {
 			continue
 		}
 
-		tc := newCompiled(b.PipelineDirs, opts)
+		tc := newCompiled(b.PipelineDirs, b.PipelineFS, opts)
 		if err := tc.CompilePipelines(ctx, sm, sp.Test.Pipeline); err != nil {
 			return fmt.Errorf("compiling subpackage %q tests: %w", sp.Name, err)
 		}
@@ -227,7 +230,7 @@ func (b *Build) Compile(ctx context.Context, opts ...CompileOption) error {
 	warnCapabilityConflicts(ctx, b.Configuration.Capabilities)
 
 	if cfg.Test != nil {
-		tc := newCompiled(b.PipelineDirs, opts)
+		tc := newCompiled(b.PipelineDirs, b.PipelineFS, opts)
 
 		if err := tc.CompilePipelines(ctx, sm, cfg.Test.Pipeline); err != nil {
 			return fmt.Errorf("compiling %q test pipelines: %w", cfg.Package.Name, err)
@@ -252,7 +255,10 @@ func (b *Build) Compile(ctx context.Context, opts ...CompileOption) error {
 
 type Compiled struct {
 	PipelineDirs []string
-	Needs        []string
+	// PipelineFS, when set, is where PipelineDirs are resolved instead of the
+	// host file system.
+	PipelineFS fs.FS
+	Needs      []string
 	// Capabilities are the Linux capabilities the compiled pipelines request be
 	// added to their runner. Pipelines can only add capabilities, so this is a
 	// plain add-list rather than an add/drop pair.
@@ -267,8 +273,8 @@ type Compiled struct {
 	embeddedSources []string
 }
 
-func newCompiled(pipelineDirs []string, opts []CompileOption) *Compiled {
-	c := &Compiled{PipelineDirs: pipelineDirs}
+func newCompiled(pipelineDirs []string, pipelineFS fs.FS, opts []CompileOption) *Compiled {
+	c := &Compiled{PipelineDirs: pipelineDirs, PipelineFS: pipelineFS}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -478,6 +484,24 @@ func (c *Compiled) readUses(ctx context.Context, uses string) ([]byte, error) {
 
 	for _, pd := range c.PipelineDirs {
 		log.Debugf("trying to load pipeline %q from %q", uses, pd)
+		if c.PipelineFS != nil {
+			// Cleaned on its own, uses still starts with ".." or "/" if it
+			// would leave pd once joined to it. Cleaning also accepts the
+			// spellings the host file system does, such as "./fetch".
+			name := path.Clean(uses + ".yaml")
+			if !fs.ValidPath(name) {
+				return nil, fmt.Errorf("pipeline 'uses' value %q resolves outside pipeline directory %q", uses, pd)
+			}
+			dir := path.Clean(pd)
+			if !fs.ValidPath(dir) {
+				continue
+			}
+			data, err = fs.ReadFile(c.PipelineFS, path.Join(dir, name))
+			if err == nil {
+				break
+			}
+			continue
+		}
 		target := filepath.Join(pd, uses+".yaml")
 		// Verify the resolved path is still within the pipeline directory.
 		if rel, err := filepath.Rel(pd, filepath.Clean(target)); err != nil || strings.HasPrefix(rel, "..") {

@@ -42,6 +42,7 @@ func addTestFlags(fs *pflag.FlagSet, flags *TestFlags) {
 	fs.StringVar(&flags.ApkCacheDir, "apk-cache-dir", "", "directory used for cached apk packages (default is system-defined cache directory)")
 	fs.StringSliceVar(&flags.Archstrs, "arch", nil, "architectures to build for (e.g., x86_64,ppc64le,arm64) -- default is all, unless specified in config")
 	fs.StringSliceVar(&flags.StrictSourcesFromCache, "strict-sources-from-cache", nil, "step kinds (git-checkout) whose steps take their sources only from --cache-dir; the test fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)")
+	fs.BoolVar(&flags.TracePipelineSteps, "trace-pipeline-steps", false, tracePipelineStepsUsage)
 	fs.StringSliceVar(&flags.TestOption, "test-option", []string{}, "build options to enable")
 	fs.StringVar(&flags.Runner, "runner", "", fmt.Sprintf("which runner to use to enable running commands, default is based on your platform. Options are %q", build.GetAllRunners()))
 	fs.StringSliceVarP(&flags.ExtraKeys, "keyring-append", "k", []string{}, "path to extra keys to include in the build environment keyring")
@@ -91,6 +92,8 @@ type TestFlags struct {
 	// StrictSourcesFromCache lists the step kinds whose sources must come from
 	// the cache directory; see --strict-sources-from-cache.
 	StrictSourcesFromCache []string
+	// TracePipelineSteps adds a pipelineStep span per step; see --trace-pipeline-steps.
+	TracePipelineSteps bool
 }
 
 // ParseTestFlags parses test flags from the provided args and returns a TestFlags struct
@@ -137,6 +140,7 @@ func (flags *TestFlags) TestOptions(ctx context.Context, args ...string) ([]buil
 		build.WithTestDisk(flags.Disk),
 		build.WithTestTimeout(flags.Timeout),
 		build.WithTestStrictSourcesFromCache(flags.StrictSourcesFromCache),
+		build.WithTestTracePipelineSteps(flags.TracePipelineSteps),
 	}
 
 	if len(args) > 0 {

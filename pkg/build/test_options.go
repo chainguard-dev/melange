@@ -266,3 +266,11 @@ func WithTestStrictSourcesFromCache(kinds []string) TestOption {
 		return err
 	}
 }
+
+// WithTestTracePipelineSteps is WithTracePipelineSteps for a test.
+func WithTestTracePipelineSteps(enabled bool) TestOption {
+	return func(t *Test) error {
+		t.TracePipelineSteps = enabled
+		return nil
+	}
+}

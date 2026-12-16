@@ -23,6 +23,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"chainguard.dev/melange/pkg/config"
+	"chainguard.dev/melange/pkg/container"
 	"chainguard.dev/melange/pkg/util"
 
 	"github.com/chainguard-dev/clog/slogtest"
@@ -400,4 +401,28 @@ func Test_validateWith(t *testing.T) {
 			require.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// A nested step runs with the default PATH, then its parent's environment,
+// then its own. The pipelines are built by hand because parsing already
+// copies a parent's environment into its children.
+func TestRunPipelineMergesParentEnvironment(t *testing.T) {
+	t.Parallel()
+	const path = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin"
+	pipelines := []config.Pipeline{{
+		Runs:        "true",
+		Environment: map[string]string{"A": "parent", "B": "parent"},
+		Pipeline: []config.Pipeline{{
+			Runs:        "true",
+			Environment: map[string]string{"B": "child", "C": "child"},
+		}},
+	}}
+
+	r := &sourcesFromCacheEnvRunner{}
+	require.NoError(t, (&Build{Runner: r}).newPipelineRunner(&container.Config{}).runPipelines(t.Context(), pipelines))
+
+	require.Equal(t, []map[string]string{
+		{"PATH": path, "A": "parent", "B": "parent"},
+		{"PATH": path, "A": "parent", "B": "child", "C": "child"},
+	}, r.steps)
 }

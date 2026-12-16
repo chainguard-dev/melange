@@ -29,6 +29,7 @@ func TestBump_versions(t *testing.T) {
 		{name: "float_issue.yaml", newVersion: "7.0.1", expectedVersion: `version: "7.0.1"`},
 		{name: "quoted.yaml", newVersion: "7.0.1", expectedVersion: `version: "7.0.1"`},
 		{name: "major_minor_patch.yaml", newVersion: "7.0.1", expectedVersion: `version: "7.0.1"`},
+		{name: "major_minor_patch.yaml", newVersion: "7.0.1\r", expectedVersion: `version: "7.0.1"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -62,6 +63,27 @@ func TestBump_versions(t *testing.T) {
 			assert.Contains(t, string(resultData), "expected-sha256: cc2c52929ace57623ff517408a577e783e10042655963b2c8f0633e109337d7a")
 		})
 	}
+}
+
+func TestBump_trimsTargetVersion(t *testing.T) {
+	dir := t.TempDir()
+	ctx := slogtest.Context(t)
+
+	data, err := os.ReadFile(filepath.Join("testdata", "expected_commit.yaml"))
+	require.NoError(t, err)
+
+	configPath := filepath.Join(dir, "expected_commit.yaml")
+	require.NoError(t, os.WriteFile(configPath, data, 0o755))
+
+	rctx, err := renovate.New(renovate.WithConfig(configPath))
+	require.NoError(t, err)
+
+	require.NoError(t, rctx.Renovate(ctx, New(ctx, WithTargetVersion("6.8\r"))))
+
+	rs, err := config.ParseConfiguration(ctx, configPath)
+	require.NoError(t, err)
+	require.Equal(t, "6.8", rs.Package.Version)
+	require.Equal(t, uint64(3), rs.Package.Epoch)
 }
 
 func TestBump_withExpectedCommit(t *testing.T) {

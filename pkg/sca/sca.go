@@ -969,8 +969,8 @@ func generatePerlDeps(ctx context.Context, hdl SCAHandle, generated *config.Depe
 		return nil
 	}
 
-	// Get the 'perlN' component of the path
-	perlVersion := strings.Split(perlModuleMatch[0], "/")[2]
+	// Get the 'perlN' component of the path.
+	perlVersion := filepath.Base(filepath.Dir(perlModuleMatch[0]))
 	// Remove the 'perl' prefix
 	perlVersion, _ = strings.CutPrefix(perlVersion, "perl")
 	log.Debugf("  perl module depends on Perl version %s", perlVersion)

@@ -125,7 +125,7 @@ pipeline:
         exit 1
       fi
 
-      "${{inputs.tidy}}" && go mod tidy
+      if [ "${{inputs.tidy}}" = true ]; then go mod tidy; fi
 
       LDFLAGS="${{inputs.strip}} ${{inputs.ldflags}}"
 
@@ -141,7 +141,7 @@ pipeline:
         done
         go mod tidy
         # If vendor is specified, update the vendor directory
-        "${{inputs.vendor}}" && go mod vendor
+        if [ "${{inputs.vendor}}" = true ]; then go mod vendor; fi
       fi
 
       # Install go mod overlay if it exists.

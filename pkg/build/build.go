@@ -939,7 +939,7 @@ func (b *Build) BuildPackage(ctx context.Context) error {
 
 	// emit the -source companion
 	if b.sourceManifest != nil {
-		if err := b.emitTo(ctx, b.sourcePackage(), b.sourceOutDir()); err != nil {
+		if err := b.emitTo(ctx, b.sourcePackage(), b.sourceOutDir(), true); err != nil {
 			return fmt.Errorf("unable to emit %s: %w", b.sourcePackageName(), err)
 		}
 	}

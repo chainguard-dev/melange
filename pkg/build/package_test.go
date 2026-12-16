@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,120 @@ func Test_removeSelfProvidedDeps_WithEmptyProvides(t *testing.T) {
 	require.Equal(t, len(final), 2, "only two depends in the list")
 	require.Equal(t, final[0], "so:libbaz.so.4", "first remaining depend should be so:libbaz.so.4")
 	require.Equal(t, final[1], "so:libfoo.so.3", "second remaining depend should be so:libfoo.so.3")
+}
+
+func Test_discardedDeps(t *testing.T) {
+	discarded := []string{
+		"so:ld-linux-x86-64.so.2",
+		"so:libc.so.6",
+		"so:libcrypto.so.3",
+		"so:libfoo.so.1",
+		"so:libssl.so.3",
+		"so:libvendored.so.2",
+		"so-ver:libbar.so.2>=2.0-r1",
+		"so-ver:libfoo.so.1>=1.0-r0",
+	}
+	vendored := []string{"so:libvendored.so.2=2"}
+	deps := config.Dependencies{
+		// Declared by name: covered. Declared as a package: still listed,
+		// since the build can't tell what openssl-3 provides.
+		Runtime:  []string{"glibc", "so:libc.so.6", "openssl-3"},
+		Provides: []string{"so:libfoo.so.1=1", "so-ver:libfoo.so.1=1.0-r0"},
+	}
+
+	// The package's own so-ver: dep is dropped; another keeps its version.
+	got := discardedDeps(discarded, vendored, deps)
+	want := []string{"so-ver:libbar.so.2>=2.0-r1", "so:ld-linux-x86-64.so.2", "so:libcrypto.so.3", "so:libssl.so.3"}
+	require.Equal(t, want, got)
+
+	require.Empty(t, discardedDeps(nil, nil, deps))
+}
+
+// GenerateDependencies on a no-depends package keeps Runtime to what the
+// recipe declares and writes the rest of what SCA found as `# discarded`
+// lines, minus self-provided and declared deps.
+func Test_GenerateDependencies_NoDependsDiscarded(t *testing.T) {
+	ctx := t.Context()
+	pc := &PackageBuild{
+		Build: &Build{
+			SourceDateEpoch: time.Unix(0, 0),
+			WorkspaceDir:    t.TempDir(),
+			Configuration:   &config.Configuration{},
+		},
+		Origin:       &config.Package{Name: "libcap", Version: "2.69"},
+		PackageName:  "libcap",
+		Arch:         "aarch64",
+		Options:      &config.PackageOption{NoDepends: true},
+		Dependencies: config.Dependencies{Runtime: []string{"so:libc.so.6"}},
+	}
+	extractAPK(t, filepath.Join("..", "sca", "testdata", "libcap-2.69-r0.apk"), pc.WorkspaceSubdir())
+	pc.Build.WorkspaceDirFS = apkofs.DirFS(ctx, pc.Build.WorkspaceDir)
+
+	require.NoError(t, pc.GenerateDependencies(ctx, &SCABuildInterface{PackageBuild: pc}))
+	require.Equal(t, []string{"so:libc.so.6"}, pc.Dependencies.Runtime)
+	require.Equal(t, []string{"so:ld-linux-aarch64.so.1"}, pc.Dependencies.Discarded)
+
+	var buf bytes.Buffer
+	require.NoError(t, pc.GenerateControlData(&buf))
+	require.Contains(t, buf.String(), "depend = so:libc.so.6\n")
+	require.Contains(t, buf.String(), "# discarded = so:ld-linux-aarch64.so.1\n")
+	require.NotContains(t, buf.String(), "# discarded = so:libc.so.6")
+	require.NotContains(t, buf.String(), "# discarded = so:libcap.so.2")
+}
+
+// The -source companion is not analysed for dependencies, so it records no
+// discarded ones, though it sets no-depends.
+func Test_GenerateDependencies_SourceCompanionNoDiscarded(t *testing.T) {
+	ctx := t.Context()
+	pc := &PackageBuild{
+		Build: &Build{
+			SourceDateEpoch: time.Unix(0, 0),
+			WorkspaceDir:    t.TempDir(),
+			Configuration:   &config.Configuration{},
+		},
+		Origin:          &config.Package{Name: "libcap", Version: "2.69"},
+		PackageName:     "libcap",
+		Arch:            "aarch64",
+		Options:         &config.PackageOption{NoProvides: true, NoDepends: true, NoCommands: true},
+		sourceCompanion: true,
+	}
+	extractAPK(t, filepath.Join("..", "sca", "testdata", "libcap-2.69-r0.apk"), pc.WorkspaceSubdir())
+	pc.Build.WorkspaceDirFS = apkofs.DirFS(ctx, pc.Build.WorkspaceDir)
+
+	require.NoError(t, pc.GenerateDependencies(ctx, &SCABuildInterface{PackageBuild: pc}))
+	require.Empty(t, pc.Dependencies.Discarded)
+}
+
+// extractAPK writes the regular files and symlinks of an apk under dir,
+// skipping its control files.
+func extractAPK(t *testing.T, apk, dir string) {
+	t.Helper()
+	f, err := os.Open(apk)
+	require.NoError(t, err)
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	require.NoError(t, err)
+	tr := tar.NewReader(zr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		require.NoError(t, err)
+		if strings.HasPrefix(hdr.Name, ".") {
+			continue
+		}
+		dst := filepath.Join(dir, hdr.Name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o755))
+		switch hdr.Typeflag {
+		case tar.TypeReg:
+			b, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(dst, b, hdr.FileInfo().Mode().Perm()))
+		case tar.TypeSymlink:
+			require.NoError(t, os.Symlink(hdr.Linkname, dst))
+		}
+	}
 }
 
 func Test_GenerateControlData(t *testing.T) {
@@ -128,6 +243,42 @@ pkgdesc = I'm a unit test
 url = https://chainguard.dev
 commit = deadbeef
 builddate = 12345678
+datahash = baadf00d
+`,
+	}, {
+		name: "discarded",
+		pb: &PackageBuild{
+			Build: &Build{
+				SourceDateEpoch: time.Unix(0, 0),
+			},
+			Origin:        pkg,
+			PackageName:   "tool",
+			Arch:          "x86_64",
+			InstalledSize: 666,
+			OriginName:    "tool",
+			Description:   "I'm a unit test",
+			URL:           "https://chainguard.dev",
+			Commit:        "deadbeef",
+			DataHash:      "baadf00d",
+			Dependencies: config.Dependencies{
+				Runtime:   []string{"glibc"},
+				Vendored:  []string{"so:libbundled.so.1=1"},
+				Discarded: []string{"so:libcrypto.so.3", "so:libssl.so.3"},
+			},
+		},
+		want: `# Generated by melange
+pkgname = tool
+pkgver = 1.2.3-r4
+arch = x86_64
+size = 666
+origin = tool
+pkgdesc = I'm a unit test
+url = https://chainguard.dev
+commit = deadbeef
+depend = glibc
+# vendored = so:libbundled.so.1=1
+# discarded = so:libcrypto.so.3
+# discarded = so:libssl.so.3
 datahash = baadf00d
 `,
 	}}

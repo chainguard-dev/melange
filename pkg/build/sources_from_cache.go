@@ -33,7 +33,7 @@ const sourceStrictEnv = "MELANGE_SOURCE_STRICT"
 
 // strictSourceKinds are the step kinds --strict-sources-from-cache accepts, each
 // named by the embedded pipeline that implements it.
-var strictSourceKinds = []string{"git-checkout"}
+var strictSourceKinds = []string{"git-checkout", "fetch"}
 
 // normalizeStrictSources validates kinds, which must name members of strictSourceKinds,
 // and returns them without duplicates. nil means the flag was not given; an

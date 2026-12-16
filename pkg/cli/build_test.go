@@ -93,13 +93,24 @@ func TestStrictSourcesFromCacheFlag(t *testing.T) {
 	}{
 		{args: nil, want: nil},
 		{args: []string{"--strict-sources-from-cache=git-checkout"}, want: []string{"git-checkout"}},
-		{args: []string{"--strict-sources-from-cache=fetch"}, wantErr: `unknown step kind "fetch"; accepted: git-checkout`},
-		{args: []string{"--strict-sources-from-cache=bogus"}, wantErr: `unknown step kind "bogus"; accepted: git-checkout`},
+		{args: []string{"--strict-sources-from-cache=fetch"}, want: []string{"fetch"}},
+		{args: []string{"--strict-sources-from-cache=git-checkout,fetch"}, want: []string{"fetch", "git-checkout"}},
+		{args: []string{"--strict-sources-from-cache=fetch,git-checkout,fetch"}, want: []string{"fetch", "git-checkout"}},
+		{args: []string{"--strict-sources-from-cache=git-checkout", "--strict-sources-from-cache=fetch"}, want: []string{"fetch", "git-checkout"}},
+		{args: []string{"--strict-sources-from-cache=fetch", "--strict-sources-from-cache=fetch"}, want: []string{"fetch"}},
+		{args: []string{"--strict-sources-from-cache=bogus"}, wantErr: `unknown step kind "bogus"; accepted: git-checkout, fetch`},
+		{args: []string{"--strict-sources-from-cache=Fetch"}, wantErr: `unknown step kind "Fetch"; accepted: git-checkout, fetch`},
+		{args: []string{"--strict-sources-from-cache=fetch,"}, wantErr: `unknown step kind ""`},
 		{args: []string{"--strict-sources-from-cache=git-checkout,git-checkout"}, want: []string{"git-checkout"}},
 		{args: []string{"--strict-sources-from-cache=git-checkout", "--strict-sources-from-cache=git-checkout"}, want: []string{"git-checkout"}},
 		{args: []string{"--strict-sources-from-cache="}, wantErr: "empty"},
 		{args: []string{"--strict-sources-from-cache=Git-Checkout"}, wantErr: `unknown step kind "Git-Checkout"`},
 		{args: []string{"--strict-sources-from-cache=git-checkout,"}, wantErr: `unknown step kind ""`},
+		// pflag's StringSlice drops an empty value that is not the first
+		{args: []string{"--strict-sources-from-cache=fetch", "--strict-sources-from-cache="}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{args: []string{"--strict-sources-from-cache=git-checkout", "--strict-sources-from-cache="}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{args: []string{"--strict-sources-from-cache=", "--strict-sources-from-cache=git-checkout"}, wantErr: "empty value; accepted: git-checkout, fetch"},
+		{args: []string{"--strict-sources-from-cache=", "--strict-sources-from-cache=fetch"}, wantErr: "empty value; accepted: git-checkout, fetch"},
 	} {
 		t.Run(fmt.Sprint(tt.args), func(t *testing.T) {
 			fs := pflag.NewFlagSet("build", pflag.ContinueOnError)
@@ -128,6 +139,40 @@ func TestStrictSourcesFromCacheFlag(t *testing.T) {
 			require.Equal(t, tt.want, b.StrictSourcesFromCache)
 			require.Equal(t, tt.want, tst.StrictSourcesFromCache)
 		})
+	}
+}
+
+// The help of every command that takes the flag names every kind it accepts.
+func TestStrictSourcesFromCacheHelp(t *testing.T) {
+	for name, add := range map[string]func(*pflag.FlagSet){
+		"build":   func(fs *pflag.FlagSet) { addBuildFlags(fs, &BuildFlags{}) },
+		"test":    func(fs *pflag.FlagSet) { addTestFlags(fs, &TestFlags{}) },
+		"rebuild": func(fs *pflag.FlagSet) { addRebuildFlags(fs, &RebuildFlags{}) },
+	} {
+		fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		add(fs)
+		f := fs.Lookup("strict-sources-from-cache")
+		require.NotNil(t, f, name)
+		require.Contains(t, f.Usage, "step kinds (git-checkout, fetch)", name)
+	}
+}
+
+// The flag renders in the help, and so in docs/md, as a plain string slice.
+func TestStrictSourcesFromCacheUsage(t *testing.T) {
+	for name, add := range map[string]func(*pflag.FlagSet){
+		"build":   func(fs *pflag.FlagSet) { addBuildFlags(fs, &BuildFlags{}) },
+		"test":    func(fs *pflag.FlagSet) { addTestFlags(fs, &TestFlags{}) },
+		"rebuild": func(fs *pflag.FlagSet) { addRebuildFlags(fs, &RebuildFlags{}) },
+	} {
+		fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		add(fs)
+		f := fs.Lookup("strict-sources-from-cache")
+		require.NotNil(t, f, name)
+		got := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		got.AddFlag(f)
+		want := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		want.StringSlice(f.Name, nil, f.Usage)
+		require.Equal(t, want.FlagUsages(), got.FlagUsages(), name)
 	}
 }
 

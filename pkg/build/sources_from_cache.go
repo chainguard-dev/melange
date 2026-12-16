@@ -106,8 +106,19 @@ func strictStep(kinds []string, uses string) string {
 // names and any key could be one a caller's directories spell, otherwise the
 // first one found in the pipeline directories, which is read and parsed only
 // the first time it is used; see usesDocument.
+//
+// With a PipelineFS the definition is also parsed afresh each time: usesCache
+// keys do not identify the file system, so two with the same directory names
+// would share entries.
 func (c *Compiled) document(ctx context.Context, uses string, embedded bool) (*yaml.Node, error) {
 	if !embedded {
+		if c.PipelineFS != nil {
+			data, err := c.readUses(ctx, uses)
+			if err != nil {
+				return nil, err
+			}
+			return parseUses(uses, data)
+		}
 		return usesDocument(c.PipelineDirs, uses, func() ([]byte, error) {
 			return c.readUses(ctx, uses)
 		})

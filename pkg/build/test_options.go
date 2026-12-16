@@ -15,6 +15,7 @@
 package build
 
 import (
+	"io/fs"
 	"time"
 
 	apko_types "chainguard.dev/apko/pkg/build/types"
@@ -53,6 +54,14 @@ func WithTestWorkspaceIgnore(workspaceIgnore string) TestOption {
 func WithTestPipelineDir(pipelineDir string) TestOption {
 	return func(t *Test) error {
 		t.PipelineDirs = append(t.PipelineDirs, pipelineDir)
+		return nil
+	}
+}
+
+// WithTestPipelineFS is WithPipelineFS for a Test.
+func WithTestPipelineFS(fsys fs.FS) TestOption {
+	return func(t *Test) error {
+		t.PipelineFS = fsys
 		return nil
 	}
 }

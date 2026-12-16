@@ -372,6 +372,31 @@ func Test_stripComments(t *testing.T) {
 		{"#!/bin/bash\nfoo\n# bar\n", "#!/bin/bash\nfoo\n"},
 		{"#!/bin/bash\nfoo\nbar\n", "#!/bin/bash\nfoo\nbar\n"},
 		{"#!/bin/bash\nfoo\n# bar\nbaz\n", "#!/bin/bash\nfoo\nbaz\n"},
+
+		// stripComments' output is the script a build runs and what the
+		// .melange.yaml embedded in every APK records, so a change in how
+		// mvdan.cc/sh prints a script changes APK bytes and makes melange
+		// rebuild report a diff. These pin the printed form of common
+		// constructs; a dependency bump that changes one MUST be called out.
+		// Heredocs.
+		{"cat <<EOF >/tmp/x\nhello $name\nEOF\n", "cat <<EOF >/tmp/x\nhello $name\nEOF\n"},
+		{"cat <<'EOF'\n$literal `not run`\nEOF\n", "cat <<'EOF'\n$literal `not run`\nEOF\n"},
+		{"cat <<-EOF\n\tindented\n\tEOF\n", "cat <<-EOF\n\tindented\nEOF\n"},
+		{"x=$(cat <<'EOF'\nfoo\nEOF\n)\necho \"$x\"\n", "x=$(\n\tcat <<'EOF'\nfoo\nEOF\n)\necho \"$x\"\n"},
+		// Quoting.
+		{"echo 'single $x' \"double $x\" $'ansi\\n' \"nested $(echo \"inner\")\" \\\"escaped\\\"\n", "echo 'single $x' \"double $x\" $'ansi\\n' \"nested $(echo \"inner\")\" \\\"escaped\\\"\n"},
+		// [[ ]].
+		{"if [[ -n \"$x\" && $y == foo* ]]; then\n  echo yes\nfi\n", "if [[ -n \"$x\" && $y == foo* ]]; then\n\techo yes\nfi\n"},
+		{"[[ $(uname -m) =~ ^(x86_64|aarch64)$ ]] || exit 0\n", "[[ $(uname -m) =~ ^(x86_64|aarch64)$ ]] || exit 0\n"},
+		// Pipelines.
+		{"find . -name '*.so' | xargs -r strip 2>/dev/null | sort |& tee log\n", "find . -name '*.so' | xargs -r strip 2>/dev/null | sort |& tee log\n"},
+		// One-line blocks ending in a control-flow command.
+		{"[ -f x ] || { echo missing; exit 1; }\n", "[ -f x ] || {\n\techo missing\n\texit 1\n}\n"},
+		{"if true; then echo a; return 1; fi\n", "if true; then\n\techo a\n\treturn 1\nfi\n"},
+		// case, line continuations and arithmetic.
+		{"case \"$arch\" in\n(x86_64) echo amd64 ;;\naarch64) echo arm64 ;;\n*) exit 1 ;;\nesac\n", "case \"$arch\" in\nx86_64) echo amd64 ;;\naarch64) echo arm64 ;;\n*) exit 1 ;;\nesac\n"},
+		{"./configure \\\n  --prefix=/usr \\\n  --with-foo\n", "./configure \\\n\t--prefix=/usr \\\n\t--with-foo\n"},
+		{"(( i = 1 + \\\n 2 ))\n", "((i = 1 + \\\n2))\n"},
 	}
 
 	for _, test := range tests {

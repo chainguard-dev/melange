@@ -183,8 +183,7 @@ func (t *Test) BuildGuest(ctx context.Context, imgConfig apko_types.ImageConfigu
 	t.Summarize(ctx)
 	bc.Summarize(ctx)
 
-	// lay out the contents for the image in a directory.
-	if err := bc.BuildImage(ctx); err != nil {
+	if err := t.buildGuestImage(ctx, bc); err != nil {
 		return "", fmt.Errorf("unable to generate image: %w", err)
 	}
 	// if the runner needs an image, create an OCI image from the directory and load it.
@@ -208,6 +207,23 @@ func (t *Test) BuildGuest(ctx context.Context, imgConfig apko_types.ImageConfigu
 	log.Debugf("pushed %s as %v", layerTarGZ, ref)
 	log.Debug("successfully built workspace with apko")
 	return ref, nil
+}
+
+func (t *Test) buildGuestImage(ctx context.Context, bc *apko_build.Context) error {
+	if err := bc.BuildImage(ctx); err != nil {
+		return err
+	}
+
+	// BuildImage keeps the verification keys in memory. apk commands in test
+	// pipelines need the keys on disk for regular and appended repositories.
+	repos := slices.Concat(bc.ImageConfiguration().Contents.Repositories, t.ExtraRepos)
+	if err := bc.APK().InitRuntimeKeys(ctx, repos...); err != nil {
+		return fmt.Errorf("discovering test repository keys: %w", err)
+	}
+	if err := bc.APK().WriteRuntimeKeys(); err != nil {
+		return fmt.Errorf("writing test repository keys: %w", err)
+	}
+	return nil
 }
 
 // IsTestless returns true if the test context does not actually do any

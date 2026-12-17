@@ -1,0 +1,25 @@
+package:
+  name: cheese
+  version: 6.8
+  epoch: 2
+  description: "a cheesy library"
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/crisps
+      tag: v${{package.version}}
+      expected-commit: foo
+  # A variable bump does not define: the expected commit, as without a
+  # resolver.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/cng
+      tag: v${{package.version}}-${{package.full-version}}
+      expected-commit: bar
+  # Still resolved.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/wine
+      tag: v${{package.version}}
+      expected-commit: baz

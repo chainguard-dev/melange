@@ -1,0 +1,21 @@
+package:
+  name: cheese
+  version: 6.8
+  epoch: 2
+  description: "a cheesy library"
+
+pipeline:
+  # No top-level git-checkout step: bump cannot tell which source the
+  # expected commit belongs to, so it writes it as it does without a
+  # resolver.
+  - pipeline:
+      - uses: git-checkout
+        with:
+          repository: https://example.com/cheese/crisps
+          tag: v${{package.version}}
+          expected-commit: foo
+      - uses: git-checkout
+        with:
+          repository: https://example.com/cheese/cng
+          tag: v${{package.version}}
+          expected-commit: bar

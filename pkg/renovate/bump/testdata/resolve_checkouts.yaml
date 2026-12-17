@@ -1,0 +1,120 @@
+package:
+  name: cheese
+  version: 6.8
+  epoch: 2
+  description: "a cheesy library"
+
+vars:
+  cng-dir: /tmp/cng
+  olive-commit: 1111111111111111111111111111111111111111
+
+var-transforms:
+  - from: ${{package.version}}
+    match: ^(\d+)\.(\d+)$
+    replace: $1-$2
+    to: dashed-version
+
+pipeline:
+  # The first checkout: the expected commit is its commit.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/crisps
+      tag: v${{package.version}}
+      expected-commit: foo
+  # Another repository on a version tag: resolved.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/cng
+      tag: v${{package.version}}
+      expected-commit: bar
+      destination: ${{vars.cng-dir}}
+  # The same source again: resolved once, same commit.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/cng
+      tag: v${{package.version}}
+      expected-commit: bar
+      destination: cng-again
+  # The same source as the first checkout: the expected commit.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/crisps
+      tag: v${{package.version}}
+      expected-commit: foo
+      destination: crisps-again
+  # The first checkout's repository on another version tag: resolved.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/crisps
+      tag: constraints-${{package.version}}
+      expected-commit: baz
+      destination: constraints
+  # A tag derived through a var-transform: resolved with the new value.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/wine
+      tag: release-${{vars.dashed-version}}
+      expected-commit: qux
+  # A branch named after the version: resolved.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/board
+      branch: pmm-${{package.version}}
+      expected-commit: quux
+  # A fixed branch of another repository: kept, not looked up.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/bird
+      branch: feature-ipinip
+      expected-commit: corge
+  # No tag or branch: kept, not looked up.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/jam
+      expected-commit: waldo
+  # A fixed tag: bump skips it.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/cheese
+      tag: crackers
+      expected-commit: grault
+  # A templated pin: kept, not looked up.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/olive
+      tag: v${{package.version}}
+      expected-commit: ${{vars.olive-commit}}
+  # No pin: nothing to write, not looked up.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/pickle
+      tag: v${{package.version}}
+
+finalize:
+  # Another repository on a version tag in finalize: resolved.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/chutney
+      tag: v${{package.version}}
+      expected-commit: garply
+
+test:
+  pipeline:
+    # The same source as the resolved cng checkout: moves with it.
+    - uses: git-checkout
+      with:
+        repository: https://example.com/cheese/cng
+        tag: v${{package.version}}
+        expected-commit: bar
+    # The same source as the first checkout: the expected commit.
+    - uses: git-checkout
+      with:
+        repository: https://example.com/cheese/crisps
+        tag: v${{package.version}}
+        expected-commit: foo
+    # The same source as the kept bird checkout: stays.
+    - uses: git-checkout
+      with:
+        repository: https://example.com/cheese/bird
+        branch: feature-ipinip
+        expected-commit: corge

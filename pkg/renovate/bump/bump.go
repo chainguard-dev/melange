@@ -38,12 +38,31 @@ import (
 // varsRefRe matches ${{vars.some-name}} references in template strings.
 var varsRefRe = regexp.MustCompile(`\$\{\{vars\.([^}]+)\}\}`)
 
+// commitRe matches a full SHA-1 or SHA-256 git object name.
+var commitRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
 // BumpConfig contains the configuration data for a bump
 // renovator.
 type BumpConfig struct {
 	TargetVersion  string
 	ExpectedCommit string
+	CommitResolver CommitResolver
 }
+
+// CheckoutSource is the source of a "git-checkout" pipeline step after
+// variable substitution for the target version. At most one of Tag and Branch
+// is set.
+type CheckoutSource struct {
+	Repository string
+	Tag        string
+	Branch     string
+}
+
+// CommitResolver returns the commit that a checkout's tag or branch names in
+// its repository: for an annotated tag, the commit the tag points to, not the
+// tag object. It returns an error when it cannot tell, such as when the tag
+// does not exist.
+type CommitResolver func(ctx context.Context, source CheckoutSource) (string, error)
 
 // Option sets a config option on a BumpConfig.
 type Option func(cfg *BumpConfig) error
@@ -62,6 +81,35 @@ func WithTargetVersion(targetVersion string) Option {
 func WithExpectedCommit(expectedCommit string) Option {
 	return func(cfg *BumpConfig) error {
 		cfg.ExpectedCommit = expectedCommit
+		return nil
+	}
+}
+
+// WithCommitResolver gives each git-checkout of another source its own commit.
+//
+// Without a resolver, bump writes the expected commit (WithExpectedCommit)
+// into every git-checkout it updates, including those that fetch a different
+// repository, tag or branch, whose commit it cannot be.
+//
+// Pass a resolver only if the expected commit is the commit of the source of
+// the first top-level git-checkout step in the main pipeline, with variables
+// substituted for the target version, as package-updater looks it up. bump
+// writes the expected commit into the checkouts of that source. For each
+// other checkout it updates, whose tag or branch depends on package.version,
+// bump writes the commit the resolver returns, even when the version is
+// unchanged. It leaves the pin of any other checkout unchanged: one on a
+// fixed tag or branch, or with no tag or branch. A resolver error, or a value
+// that is not a full commit hash, fails the bump. Without an expected commit,
+// bump updates no pins and does not call the resolver.
+//
+// Where bump cannot tell a checkout's source, it writes the expected commit
+// as it does without a resolver: for every checkout when the main pipeline
+// has no top-level git-checkout step or the first one's source cannot be
+// evaluated, and for a checkout whose own source cannot be evaluated, such as
+// one that uses a variable only defined at build time.
+func WithCommitResolver(resolver CommitResolver) Option {
+	return func(cfg *BumpConfig) error {
+		cfg.CommitResolver = resolver
 		return nil
 	}
 }
@@ -158,7 +206,19 @@ func New(ctx context.Context, opts ...Option) renovate.Renovator {
 			}
 		}
 
-		bumped := make(map[gitCheckoutSource]struct{}, len(gitCheckoutNodes))
+		// With a resolver, find the source the expected commit belongs to, so
+		// that checkouts of other sources can get their own commits.
+		var commits *commitPlan
+		if bcfg.CommitResolver != nil && bcfg.ExpectedCommit != "" {
+			commits, err = newCommitPlan(ctx, rc, bcfg)
+			if err != nil {
+				return err
+			}
+		}
+
+		// bumped maps the source of each checkout the loop below updates, as
+		// written before the bump, to the commit it was given.
+		bumped := make(map[gitCheckoutSource]string, len(gitCheckoutNodes))
 		for _, gitCheckoutNode := range gitCheckoutNodes {
 			// When there are multiple git-checkout nodes, only bump the ones
 			// whose tag is derived from package.version. With a single
@@ -170,10 +230,22 @@ func New(ctx context.Context, opts ...Option) renovate.Renovator {
 				continue
 			}
 
-			if source, ok := readGitCheckoutSource(gitCheckoutNode); ok {
-				bumped[source] = struct{}{}
+			commit := bcfg.ExpectedCommit
+			if commits != nil {
+				var keep bool
+				commit, keep, err = commits.commitFor(ctx, gitCheckoutNode)
+				if err != nil {
+					return err
+				}
+				if keep {
+					continue
+				}
 			}
-			if err := updateGitCheckout(ctx, gitCheckoutNode, bcfg.ExpectedCommit); err != nil {
+
+			if source, ok := readGitCheckoutSource(gitCheckoutNode); ok {
+				bumped[source] = commit
+			}
+			if err := updateGitCheckout(ctx, gitCheckoutNode, commit); err != nil {
 				return err
 			}
 		}
@@ -187,15 +259,159 @@ func New(ctx context.Context, opts ...Option) renovate.Renovator {
 			if !ok {
 				continue
 			}
-			if _, ok := bumped[source]; !ok {
+			commit, ok := bumped[source]
+			if !ok {
 				continue
 			}
-			if err := updateGitCheckout(ctx, gitCheckoutNode, bcfg.ExpectedCommit); err != nil {
+			if err := updateGitCheckout(ctx, gitCheckoutNode, commit); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
+}
+
+// commitPlan decides which commit each main-pipeline git-checkout gets when
+// bump has a commit resolver. See WithCommitResolver.
+type commitPlan struct {
+	rc       *renovate.RenovationContext
+	expected string
+	resolver CommitResolver
+	// primary is the source of the first git-checkout step in the main
+	// pipeline, the one the expected commit belongs to. ok is false when
+	// the main pipeline has no top-level git-checkout step.
+	primary CheckoutSource
+	ok      bool
+	// resolved caches the resolver's answer for each source.
+	resolved map[CheckoutSource]string
+}
+
+func newCommitPlan(ctx context.Context, rc *renovate.RenovationContext, bcfg BumpConfig) (*commitPlan, error) {
+	p := &commitPlan{
+		rc:       rc,
+		expected: bcfg.ExpectedCommit,
+		resolver: bcfg.CommitResolver,
+		resolved: map[CheckoutSource]string{},
+	}
+
+	// Callers look the expected commit up from the first top-level
+	// git-checkout step of the main pipeline, so that step's source is
+	// the one it belongs to.
+	pipeline, err := renovate.NodeFromMapping(rc.Configuration.Root().Content[0], "pipeline")
+	if err != nil {
+		if strings.Contains(err.Error(), "not found in mapping") {
+			return p, nil
+		}
+		return nil, err
+	}
+	for _, step := range pipeline.Content {
+		uses, err := renovate.NodeFromMapping(step, "uses")
+		if err != nil || uses.Value != "git-checkout" {
+			continue
+		}
+		p.primary, err = evaluateCheckoutSource(rc.Vars, step)
+		if err != nil {
+			// Such as a variable that is only defined at build time.
+			clog.FromContext(ctx).Warnf("not resolving commits per checkout: %v", err)
+			return p, nil
+		}
+		p.ok = true
+		break
+	}
+	return p, nil
+}
+
+// commitFor returns the commit for a git-checkout node that bump updates, or
+// keep=true if bump should leave the node's pin as it is.
+func (p *commitPlan) commitFor(ctx context.Context, node *yaml.Node) (commit string, keep bool, err error) {
+	log := clog.FromContext(ctx)
+
+	// Without a first checkout to compare against, there is no telling which
+	// checkouts the expected commit belongs to: keep the behavior bump has
+	// without a resolver.
+	if !p.ok {
+		return p.expected, false, nil
+	}
+
+	source, err := evaluateCheckoutSource(p.rc.Vars, node)
+	if err != nil {
+		// Such as a variable that is only defined at build time. Keep the
+		// behavior bump has without a resolver.
+		log.Warnf("not resolving the commit of this checkout: %v", err)
+		return p.expected, false, nil
+	}
+	if source == p.primary {
+		return p.expected, false, nil
+	}
+
+	// A checkout of another source. Leave alone a pin bump would not
+	// rewrite anyway, so as not to look up a commit that is not used.
+	withNode, err := renovate.NodeFromMapping(node, "with")
+	if err != nil {
+		return "", false, err
+	}
+	pin, err := renovate.NodeFromMapping(withNode, "expected-commit")
+	if err != nil || strings.Contains(pin.Value, "${{") {
+		return "", true, nil
+	}
+
+	// Only a tag or branch that moves with package.version names a new
+	// commit. A fixed tag or branch keeps the commit it was pinned to.
+	ref := ""
+	if tag, err := renovate.NodeFromMapping(withNode, "tag"); err == nil {
+		ref = tag.Value
+	} else if branch, err := renovate.NodeFromMapping(withNode, "branch"); err == nil {
+		ref = branch.Value
+	}
+	if ref == "" || !dependsOnVersion(ref, p.rc.Configuration) {
+		log.Infof("keeping expected-commit of %s: its ref does not depend on package.version", source.Repository)
+		return "", true, nil
+	}
+
+	if commit, ok := p.resolved[source]; ok {
+		return commit, false, nil
+	}
+	commit, err = p.resolver(ctx, source)
+	if err != nil {
+		return "", false, fmt.Errorf("resolving commit for %s (tag %q, branch %q): %w", source.Repository, source.Tag, source.Branch, err)
+	}
+	if !commitRe.MatchString(commit) {
+		return "", false, fmt.Errorf("resolving commit for %s (tag %q, branch %q): %q is not a full commit hash", source.Repository, source.Tag, source.Branch, commit)
+	}
+	log.Infof("resolved %s (tag %q, branch %q) to commit %s", source.Repository, source.Tag, source.Branch, commit)
+	p.resolved[source] = commit
+	return commit, false, nil
+}
+
+// evaluateCheckoutSource reads the repository, tag and branch of a
+// "git-checkout" pipeline node and substitutes variables in them.
+func evaluateCheckoutSource(vars map[string]string, node *yaml.Node) (CheckoutSource, error) {
+	withNode, err := renovate.NodeFromMapping(node, "with")
+	if err != nil {
+		return CheckoutSource{}, err
+	}
+	value := func(key string) (string, error) {
+		n, err := renovate.NodeFromMapping(withNode, key)
+		if err != nil {
+			return "", nil
+		}
+		v, err := util.MutateStringFromMap(vars, n.Value)
+		if err != nil {
+			return "", fmt.Errorf("evaluating git-checkout %s %q: %w", key, n.Value, err)
+		}
+		return v, nil
+	}
+	var source CheckoutSource
+	if source.Repository, err = value("repository"); err != nil {
+		return CheckoutSource{}, err
+	}
+	if source.Tag, err = value("tag"); err != nil {
+		return CheckoutSource{}, err
+	}
+	if source.Branch, err = value("branch"); err != nil {
+		return CheckoutSource{}, err
+	}
+	return source, nil
 }
 
 // mainStageNodes returns the YAML nodes of the stages that make up the main

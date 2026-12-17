@@ -15,11 +15,22 @@
 package build
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"chainguard.dev/apko/pkg/apk/apk"
+	apkofs "chainguard.dev/apko/pkg/apk/fs"
+	apko_build "chainguard.dev/apko/pkg/build"
 	apko_types "chainguard.dev/apko/pkg/build/types"
 	"github.com/chainguard-dev/clog/slogtest"
 	"github.com/google/go-cmp/cmp"
@@ -55,6 +66,48 @@ func defaultEnv(opts ...func(*apko_types.ImageConfiguration)) apko_types.ImageCo
 	}
 
 	return env
+}
+
+func TestGuestRepositoryKeys(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	modulus := base64.RawURLEncoding.EncodeToString(key.N.Bytes())
+	mux := http.NewServeMux()
+	mux.HandleFunc("/{repo}/apk-configuration", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"jwks_uri":"http://%s/%s/jwks"}`, r.Host, r.PathValue("repo"))
+	})
+	mux.HandleFunc("/{repo}/jwks", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"keys":[{"kty":"RSA","kid":"%s","n":"%s","e":"AQAB"}]}`, r.PathValue("repo"), modulus)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	guest := apkofs.NewMemFS()
+	test := Test{ExtraRepos: []string{server.URL + "/extra"}}
+	cfg := apko_types.ImageConfiguration{Contents: apko_types.ImageContents{
+		Repositories:      []string{server.URL + "/regular"},
+		BuildRepositories: []string{server.URL + "/build"},
+	}}
+	bc, err := apko_build.New(t.Context(), guest,
+		apko_build.WithImageConfiguration(cfg),
+		apko_build.WithExtraBuildRepos(test.ExtraRepos),
+		apko_build.WithJWKSAllowedOrigins(server.URL),
+		apko_build.WithCache(t.TempDir(), false, apk.NewCache(true)),
+		apko_build.WithPreResolvedPackages(nil),
+	)
+	require.NoError(t, err)
+	require.NoError(t, test.buildGuestImage(t.Context(), bc))
+
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	require.NoError(t, err)
+	want := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	for _, name := range []string{"regular", "extra"} {
+		got, err := guest.ReadFile("etc/apk/keys/" + name + ".rsa.pub")
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	_, err = guest.Lstat("etc/apk/keys/build.rsa.pub")
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 func TestBuildWorkspaceConfig(t *testing.T) {

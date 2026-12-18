@@ -12,12 +12,15 @@ inputs:
 
   directory:
     description: |
-      The directory to extract the artifact into (passed to `tar -C`)
+      The directory to extract the artifact into (passed to `tar -C`).
+      Ignored when `extract` is false. The artifact itself is always
+      downloaded to the working directory, named after the basename of the URI.
     default: .
 
   extract:
     description: |
       Whether to extract the downloaded artifact as a source tarball.
+      If false, `directory` is ignored.
     default: true
 
   expected-sha256:

@@ -22,6 +22,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"go/version"
 	"io"
 	"io/fs"
 	"os"
@@ -752,6 +753,20 @@ func generateSharedObjectNameDeps(ctx context.Context, hdl SCAHandle, generated 
 			generated.Runtime = append(generated.Runtime, "NIST-ESV-318")
 		}
 
+		// post-quantum algorithms and protocols that a non-FIPS binary
+		// implements with crypto/mlkem, crypto/mldsa and crypto/tls
+		if goVersion, ok := goPQCToolchain(buildinfo); ok {
+			funcs, pkgs := goPQCNames()
+			linked, err := goLinked(ef, funcs, pkgs)
+			if err != nil {
+				log.Warnf("not checking %s for post-quantum cryptography: %v", path, err)
+			}
+			if pqc := goPQCPackages(goVersion, linked); len(pqc) > 0 {
+				log.Infof("  found post-quantum cryptography in %s: %s", path, strings.Join(pqc, " "))
+				generated.Runtime = append(generated.Runtime, pqc...)
+			}
+		}
+
 		return nil
 	}); err != nil {
 		return err
@@ -846,6 +861,286 @@ func msftToolsetSupportsLibcrypto4(toolset string) bool {
 		return false
 	}
 	return apk.CompareVersions(ver, minGoMsft126Libcrypto4) >= 0
+}
+
+// goPQCRule says which wolfi-dev/os PQC-* indicator packages a Go binary
+// depends on for the post-quantum cryptography of the standard library that
+// it links.
+type goPQCRule struct {
+	// uses names functions of the standard library. The rule applies to a
+	// binary that links any one of them.
+	uses []string
+	// unless names a package of the standard library that refers to uses
+	// whether or not the program runs them. The rule does not apply to a
+	// binary that links any function of that package.
+	unless string
+	// since is the first Go release that the rule applies to.
+	since string
+	// packages are the PQC-* packages for what such a binary implements.
+	packages []string
+}
+
+// A binary is judged by the functions that it links, not by the packages that
+// it imports: everything that imports net/http imports crypto/tls and
+// crypto/x509 with it and, from Go 1.26, crypto/hpke.
+//
+// All of these are exported functions, so the Go compatibility promise keeps
+// their names. None is a method. If a program looks methods up by name through
+// reflection, as text/template does, the linker keeps every exported method of
+// every type that reaches an interface, whether or not anything calls it.
+var (
+	// goMLKEMFuncs generate an ML-KEM key.
+	goMLKEMFuncs = []string{
+		"crypto/mlkem.GenerateKey768",
+		"crypto/mlkem.GenerateKey1024",
+	}
+
+	// goMLKEMKeyFuncs make an ML-KEM key from its seed or encoding. With
+	// goMLKEMFuncs, they are the only source of a key.
+	goMLKEMKeyFuncs = []string{
+		"crypto/mlkem.NewDecapsulationKey768",
+		"crypto/mlkem.NewDecapsulationKey1024",
+		"crypto/mlkem.NewEncapsulationKey768",
+		"crypto/mlkem.NewEncapsulationKey1024",
+	}
+
+	// goHPKEMLKEMFuncs return the KEMs of crypto/hpke that run ML-KEM, alone
+	// or in a hybrid, and wrap ML-KEM keys for them.
+	goHPKEMLKEMFuncs = []string{
+		"crypto/hpke.MLKEM768",
+		"crypto/hpke.MLKEM1024",
+		"crypto/hpke.MLKEM768X25519",
+		"crypto/hpke.MLKEM768P256",
+		"crypto/hpke.MLKEM1024P384",
+		"crypto/hpke.NewMLKEMPrivateKey",
+		"crypto/hpke.NewMLKEMPublicKey",
+		"crypto/hpke.NewHybridPrivateKey",
+		"crypto/hpke.NewHybridPublicKey",
+	}
+
+	// goMLDSAFuncs generate an ML-DSA key and verify a signature.
+	goMLDSAFuncs = []string{
+		"crypto/mldsa.GenerateKey",
+		"crypto/mldsa.Verify",
+	}
+
+	// goMLDSAKeyFuncs make an ML-DSA key from its seed or encoding. With
+	// goMLDSAFuncs, they are the only source of a key.
+	goMLDSAKeyFuncs = []string{
+		"crypto/mldsa.NewPrivateKey",
+		"crypto/mldsa.NewPublicKey",
+	}
+
+	// goTLSFuncs make the connections that TLS and QUIC handshake on.
+	goTLSFuncs = []string{
+		"crypto/tls.Client",
+		"crypto/tls.Server",
+		"crypto/tls.QUICClient",
+		"crypto/tls.QUICServer",
+	}
+)
+
+// goPQCRules follows the Go release notes, https://go.dev/doc/go1.24 and
+// later:
+//
+//   - Go 1.24: "The new crypto/mlkem package implements ML-KEM-768 and
+//     ML-KEM-1024", which is FIPS 203. In crypto/tls, "the new post-quantum
+//     X25519MLKEM768 key exchange mechanism is now supported and is enabled
+//     by default": one of the three hybrid groups of RFC 10024, none of
+//     which is mandatory, and the only one that it registers as recommended.
+//     Go 1.26 added the other two, SecP256r1MLKEM768 and SecP384r1MLKEM1024.
+//   - Go 1.26: "The new crypto/hpke package implements Hybrid Public Key
+//     Encryption (HPKE) as specified in RFC 9180, including support for
+//     post-quantum hybrid KEMs", on top of crypto/mlkem.
+//   - Go 1.27: "The new crypto/mldsa package implements the post-quantum
+//     ML-DSA signature scheme specified in FIPS 204", and "crypto/tls now
+//     supports ML-DSA signatures in TLS 1.3", which is draft-ietf-tls-mldsa.
+//     In crypto/tls, "the MLKEM1024 key exchange is now supported", which is
+//     a group of draft-ietf-tls-mlkem. A program has to enable that one, with
+//     Config.CurvePreferences.
+//
+// A binary that makes TLS connections also implements the algorithm under
+// each protocol. It need not link crypto/mlkem for that: crypto/tls used an
+// internal package before Go 1.26.
+//
+// Two packages of the standard library make keys of their own, so linking
+// one voids the rule for the functions that make a key. The initialization of
+// crypto/hpke builds its hybrid KEMs out of those of crypto/mlkem, and
+// crypto/x509 makes a crypto/mldsa key of what it finds in a certificate or a
+// PKCS #8 file. That misses a binary that links such a package and makes keys
+// itself, yet neither generates one nor verifies a signature.
+//
+// As of Go 1.27 the standard library has no SLH-DSA (FIPS 205), so PQC-SLHDSA
+// is never generated.
+var goPQCRules = []goPQCRule{
+	{uses: goMLKEMFuncs, since: "go1.24", packages: []string{"PQC-MLKEM"}},
+	{uses: goMLKEMKeyFuncs, unless: "crypto/hpke", since: "go1.24", packages: []string{"PQC-MLKEM"}},
+	{uses: goHPKEMLKEMFuncs, since: "go1.26", packages: []string{"PQC-MLKEM"}},
+	{uses: goMLDSAFuncs, since: "go1.27", packages: []string{"PQC-MLDSA"}},
+	{uses: goMLDSAKeyFuncs, unless: "crypto/x509", since: "go1.27", packages: []string{"PQC-MLDSA"}},
+	{uses: goTLSFuncs, since: "go1.24", packages: []string{"PQC-MLKEM", "PQC-RFC-10024"}},
+	{uses: goTLSFuncs, since: "go1.27", packages: []string{"PQC-MLDSA", "PQC-DRAFT-IETF-TLS-MLDSA", "PQC-DRAFT-IETF-TLS-MLKEM"}},
+}
+
+// goPQCToolchain returns the Go release that built the binary with the given
+// build info, and whether PQC-* dependencies are generated for that binary.
+//
+// Only a non-FIPS binary from a Chainguard Go toolchain gets any. Those
+// toolchains stamp chainguard_go_package, which stands for a repository that
+// has the PQC-* packages: anywhere else, the dependency would make the package
+// uninstallable. What a FIPS binary may claim depends on its validated
+// cryptographic module rather than on the Go release, so those are skipped.
+func goPQCToolchain(bi *buildinfo.BuildInfo) (string, bool) {
+	var chainguard bool
+	for _, setting := range bi.Settings {
+		switch setting.Key {
+		case "chainguard_go_package":
+			chainguard = setting.Value != ""
+		case "chainguard_cryptographic_module":
+			return "", false
+		case "GOFIPS140":
+			if setting.Value != "off" {
+				return "", false
+			}
+		case "microsoft_systemcrypto":
+			if setting.Value == "1" {
+				return "", false
+			}
+		}
+	}
+	if !chainguard {
+		return "", false
+	}
+
+	// GoVersion is "go1.27.1", or "go1.27.1 X:jsonv2" when built with a
+	// GOEXPERIMENT. A development toolchain ("devel go1.28-...") is not a
+	// release, and gets nothing.
+	goVersion, _, _ := strings.Cut(bi.GoVersion, " ")
+	if !version.IsValid(goVersion) {
+		return "", false
+	}
+	return goVersion, true
+}
+
+// goPQCNames returns the functions and the packages that goPQCRules look for.
+func goPQCNames() (funcs, pkgs []string) {
+	for _, rule := range goPQCRules {
+		for _, name := range rule.uses {
+			if !slices.Contains(funcs, name) {
+				funcs = append(funcs, name)
+			}
+		}
+		if rule.unless != "" && !slices.Contains(pkgs, rule.unless) {
+			pkgs = append(pkgs, rule.unless)
+		}
+	}
+	return funcs, pkgs
+}
+
+// goPQCPackages returns the PQC-* packages that a binary depends on, given
+// the Go release that built it and which of goPQCNames it links.
+func goPQCPackages(goVersion string, linked map[string]bool) []string {
+	var pkgs []string
+	for _, rule := range goPQCRules {
+		if version.Compare(goVersion, rule.since) < 0 || linked[rule.unless] {
+			continue
+		}
+		if !slices.ContainsFunc(rule.uses, func(name string) bool { return linked[name] }) {
+			continue
+		}
+		for _, pkg := range rule.packages {
+			if !slices.Contains(pkgs, pkg) {
+				pkgs = append(pkgs, pkg)
+			}
+		}
+	}
+	slices.Sort(pkgs)
+	return pkgs
+}
+
+// goLinked reports which of the named functions the Go binary ef links, and
+// of which of the named packages it links any function.
+//
+// The Go linker drops the functions that nothing reaches. The ones it keeps,
+// and the ones inlined into them, are named in the pclntab section, which the
+// runtime needs and so survives stripping.
+func goLinked(ef *elf.File, funcs, pkgs []string) (map[string]bool, error) {
+	// cmd/internal/objfile looks in both places: a PIE binary may keep the
+	// table under .data.rel.ro.
+	sec := ef.Section(".gopclntab")
+	if sec == nil {
+		sec = ef.Section(".data.rel.ro.gopclntab")
+	}
+	if sec == nil {
+		return nil, nil
+	}
+
+	// The names are NUL-terminated, and the package path of a function ends
+	// at the first dot after its last slash.
+	names := slices.Concat(funcs, pkgs)
+	needles := make([][]byte, 0, len(names))
+	for _, name := range funcs {
+		needles = append(needles, []byte("\x00"+name+"\x00"))
+	}
+	for _, name := range pkgs {
+		needles = append(needles, []byte("\x00"+name+"."))
+	}
+	found, err := readerContains(sec.Open(), needles)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", sec.Name, err)
+	}
+
+	linked := make(map[string]bool, len(names))
+	for i, name := range names {
+		if found[i] {
+			linked[name] = true
+		}
+	}
+	return linked, nil
+}
+
+// readerContains reports, for each needle, whether what r reads contains it.
+// It reads in chunks, because the pclntab of a large binary is tens of
+// megabytes or more.
+func readerContains(r io.Reader, needles [][]byte) ([]bool, error) {
+	found := make([]bool, len(needles))
+	missing := len(needles)
+
+	// The tail of each chunk is kept, so that a match across two chunks is
+	// found. A chunk without what all needles start with has none of them,
+	// which saves looking for each one.
+	keep := 0
+	var prefix []byte
+	for i, needle := range needles {
+		keep = max(keep, len(needle)-1)
+		if i == 0 {
+			prefix = needle
+		}
+		for !bytes.HasPrefix(needle, prefix) {
+			prefix = prefix[:len(prefix)-1]
+		}
+	}
+	buf := make([]byte, keep+64<<10)
+	n := 0
+	for {
+		m, err := io.ReadFull(r, buf[n:])
+		n += m
+		if bytes.Contains(buf[:n], prefix) {
+			for i, needle := range needles {
+				if !found[i] && bytes.Contains(buf[:n], needle) {
+					found[i] = true
+					missing--
+				}
+			}
+		}
+		if missing == 0 || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return found, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		n = copy(buf, buf[n-keep:])
+	}
 }
 
 // TODO(xnox): Note remove this feature flag, once successful

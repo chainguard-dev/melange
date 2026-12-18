@@ -875,19 +875,24 @@ func TestGoLinked(t *testing.T) {
 	if err != nil {
 		t.Skip("no go toolchain in PATH")
 	}
-	env := append(os.Environ(), "GOOS=linux", "CGO_ENABLED=0", "GOFLAGS=", "GOWORK=off", "GOTOOLCHAIN=local")
-
-	cmd := exec.CommandContext(t.Context(), goBin, "env", "GOVERSION")
-	cmd.Env = env
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("%v: %v", cmd.Args, err)
+	env := append(os.Environ(), "GOOS=linux", "GOFLAGS=", "GOWORK=off", "GOTOOLCHAIN=local")
+	goEnv := func(name string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), goBin, "env", name)
+		cmd.Env = env
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%v: %v", cmd.Args, err)
+		}
+		return strings.TrimSpace(string(out))
 	}
 	// the commands need crypto/mldsa, and the packages depend on the release
-	goVersion := strings.TrimSpace(string(out))
+	goVersion := goEnv("GOVERSION")
 	if !version.IsValid(goVersion) || version.Compare(goVersion, "go1.27") < 0 {
 		t.Skipf("needs a release of Go 1.27 or newer, have %q", goVersion)
 	}
+	// the go command leaves cgo off where it finds no C compiler for linux
+	haveCgo := goEnv("CGO_ENABLED") == "1"
 
 	var (
 		mlkem = []string{"PQC-MLKEM"}
@@ -896,16 +901,22 @@ func TestGoLinked(t *testing.T) {
 
 		stripped = []string{"-ldflags=-s -w"}
 		pie      = []string{"-buildmode=pie", "-ldflags=-s -w"}
+		// the C linker links these, as it does a binary that has C code
+		extld    = []string{"-ldflags=-s -w -linkmode=external"}
+		extldPIE = []string{"-buildmode=pie", "-ldflags=-s -w -linkmode=external"}
 	)
 	funcs, pkgs := goPQCNames()
 	for _, tc := range []struct {
 		pkg  string
+		cgo  bool
 		args []string
 		want []string
 	}{
 		{pkg: "client", want: tls},
 		{pkg: "client", args: stripped, want: tls},
 		{pkg: "client", args: pie, want: tls},
+		{pkg: "client", cgo: true, args: extld, want: tls},
+		{pkg: "client", cgo: true, args: extldPIE, want: tls},
 		{pkg: "server", args: stripped, want: tls},
 		{pkg: "quic", args: stripped, want: tls},
 		// never serves TLS, but the server of net/http links crypto/tls.Client
@@ -925,15 +936,24 @@ func TestGoLinked(t *testing.T) {
 		{pkg: "unused"},
 		{pkg: "unused", args: stripped},
 		{pkg: "unused", args: pie},
+		{pkg: "unused", cgo: true, args: extldPIE},
 		{pkg: "parse"},
 		{pkg: "parse", args: stripped},
 	} {
 		t.Run(strings.Join(append([]string{tc.pkg}, tc.args...), " "), func(t *testing.T) {
+			cgo := "CGO_ENABLED=0"
+			if tc.cgo {
+				if !haveCgo {
+					t.Skip("no C compiler for linux")
+				}
+				cgo = "CGO_ENABLED=1"
+			}
+
 			bin := filepath.Join(t.TempDir(), tc.pkg)
 			args := append([]string{"build", "-trimpath", "-buildvcs=false", "-o", bin}, tc.args...)
 			cmd := exec.CommandContext(t.Context(), goBin, append(args, "./"+tc.pkg)...)
 			cmd.Dir = filepath.Join("testdata", "go-pqc-bin")
-			cmd.Env = env
+			cmd.Env = append(slices.Clip(env), cgo)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%v: %v\n%s", cmd.Args, err, out)
 			}
@@ -955,8 +975,8 @@ func TestGoLinked(t *testing.T) {
 	}
 }
 
-func TestGoLinkedNotGo(t *testing.T) {
-	// a C library has no pclntab
+func TestGoLinkedNoPclntab(t *testing.T) {
+	// a C library has no pclntab, so what it links is not known
 	th := handleFromApk(slogtest.Context(t), t, "libcap-2.69-r0.apk", "libcap.yaml")
 	defer th.exp.Close()
 
@@ -973,12 +993,8 @@ func TestGoLinkedNotGo(t *testing.T) {
 	defer ef.Close()
 
 	funcs, pkgs := goPQCNames()
-	got, err := goLinked(ef, funcs, pkgs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 0 {
-		t.Errorf("goLinked() = %v, want none", got)
+	if got, err := goLinked(ef, funcs, pkgs); err == nil {
+		t.Errorf("goLinked() = %v, want an error", got)
 	}
 }
 

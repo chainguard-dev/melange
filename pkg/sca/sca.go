@@ -1066,16 +1066,19 @@ func goPQCPackages(goVersion string, linked map[string]bool) []string {
 //
 // The Go linker drops the functions that nothing reaches. The ones it keeps,
 // and the ones inlined into them, are named in the pclntab section, which the
-// runtime needs and so survives stripping.
+// runtime needs and so survives stripping. A binary without that section is
+// an error, because what it links is not known.
 func goLinked(ef *elf.File, funcs, pkgs []string) (map[string]bool, error) {
-	// cmd/internal/objfile looks in both places: a PIE binary may keep the
-	// table under .data.rel.ro.
+	// Since Go 1.26 the section has this name in every build mode, whichever
+	// linker links the binary. Before that a position-independent binary
+	// kept the table under .data.rel.ro, where the C linker, which links the
+	// binaries that have C code, merged it into .data.rel.ro itself.
 	sec := ef.Section(".gopclntab")
 	if sec == nil {
 		sec = ef.Section(".data.rel.ro.gopclntab")
 	}
 	if sec == nil {
-		return nil, nil
+		return nil, errors.New("no pclntab section")
 	}
 
 	// The names are NUL-terminated, and the package path of a function ends

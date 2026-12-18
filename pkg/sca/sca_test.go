@@ -908,6 +908,8 @@ func TestGoLinked(t *testing.T) {
 		{pkg: "client", args: pie, want: tls},
 		{pkg: "server", args: stripped, want: tls},
 		{pkg: "quic", args: stripped, want: tls},
+		// never serves TLS, but the server of net/http links crypto/tls.Client
+		{pkg: "plainhttp", args: stripped, want: tls},
 
 		{pkg: "mlkem", want: mlkem},
 		{pkg: "mlkem", args: stripped, want: mlkem},

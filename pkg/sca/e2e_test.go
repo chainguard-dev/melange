@@ -17,8 +17,10 @@
 package sca
 
 import (
+	"net/http"
 	"testing"
 
+	"chainguard.dev/apko/pkg/apk/apk"
 	"github.com/chainguard-dev/clog/slogtest"
 	"github.com/google/go-cmp/cmp"
 
@@ -207,6 +209,46 @@ func TestAnalyze(t *testing.T) {
 			}
 			if diff := cmp.Diff(c.want, got); diff != "" {
 				t.Errorf("Analyze(): (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestGoPQCPackagesInWolfi checks that Wolfi publishes every package that
+// goPQCRules can make a Go binary depend on. A name that it does not have
+// would make every package that its Go toolchain builds uninstallable.
+func TestGoPQCPackagesInWolfi(t *testing.T) {
+	for _, arch := range []string{"x86_64", "aarch64"} {
+		t.Run(arch, func(t *testing.T) {
+			url := "https://packages.wolfi.dev/os/" + arch + "/APKINDEX.tar.gz"
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s: %s", url, resp.Status)
+			}
+
+			index, err := apk.IndexFromArchive(resp.Body)
+			if err != nil {
+				t.Fatalf("reading %s: %v", url, err)
+			}
+			published := map[string]bool{}
+			for _, pkg := range index.Packages {
+				published[pkg.Name] = true
+			}
+
+			for _, rule := range goPQCRules {
+				for _, pkg := range rule.packages {
+					if !published[pkg] {
+						t.Errorf("%s is not in %s", pkg, url)
+					}
+				}
 			}
 		})
 	}

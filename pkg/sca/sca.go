@@ -931,7 +931,10 @@ var (
 		"crypto/mldsa.NewPublicKey",
 	}
 
-	// goTLSFuncs make the connections that TLS and QUIC handshake on.
+	// goTLSFuncs make the connections that TLS and QUIC handshake on. The
+	// server of net/http makes one for each plain connection too, to offer it
+	// to the HTTP/2 server, so a binary that serves HTTP counts whether or
+	// not it ever serves TLS: the linker keeps the handshake either way.
 	goTLSFuncs = []string{
 		"crypto/tls.Client",
 		"crypto/tls.Server",

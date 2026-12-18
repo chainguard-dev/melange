@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Chainguard, Inc
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: rust-pqc-bin
+  version: 0.0.1
+  epoch: 0
+  description: "A tiny non-FIPS rust binary that connects with the TLS provider of rustls that uses AWS-LC"
+  copyright:
+    - license: Apache-2.0
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+    packages:
+      - build-base
+      - busybox
+      - ca-certificates-bundle
+      - cargo-auditable
+      - rust
+      - wolfi-baselayout
+
+pipeline:
+  # builds the binaries of every member of the workspace
+  - uses: cargo/build
+    with:
+      opts: --release --locked
+      output: rust-pqc-tls
+
+  - uses: strip
+
+subpackages:
+  - name: rust-pqc-bin-ring
+    description: "A tiny non-FIPS rust binary that connects with the TLS provider of rustls that uses ring"
+    pipeline:
+      - runs: install -Dm755 target/release/rust-pqc-ring "${{targets.contextdir}}/usr/bin/rust-pqc-ring"
+      - uses: strip
+
+  - name: rust-pqc-bin-unused
+    description: "A tiny non-FIPS rust binary that depends on rustls without using it"
+    pipeline:
+      - runs: install -Dm755 target/release/rust-pqc-unused "${{targets.contextdir}}/usr/bin/rust-pqc-unused"
+      - uses: strip
+
+  - name: rust-pqc-bin-mlkem
+    description: "A tiny non-FIPS rust binary that runs ML-KEM without TLS"
+    pipeline:
+      - runs: install -Dm755 target/release/rust-pqc-mlkem "${{targets.contextdir}}/usr/bin/rust-pqc-mlkem"
+      - uses: strip
+
+  - name: rust-pqc-bin-mldsa
+    description: "A tiny non-FIPS rust binary that runs ML-DSA without TLS"
+    pipeline:
+      - runs: install -Dm755 target/release/rust-pqc-mldsa "${{targets.contextdir}}/usr/bin/rust-pqc-mldsa"
+      - uses: strip
+
+  - name: rust-pqc-bin-slhdsa
+    description: "A tiny non-FIPS rust binary that runs SLH-DSA"
+    pipeline:
+      - runs: install -Dm755 target/release/rust-pqc-slhdsa "${{targets.contextdir}}/usr/bin/rust-pqc-slhdsa"
+      - uses: strip

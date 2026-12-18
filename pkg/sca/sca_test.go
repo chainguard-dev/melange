@@ -16,6 +16,7 @@
 //go:generate go run ./../../ build --generate-index=false --out-dir=./testdata/generated ./testdata/ld-so-conf-d-test.yaml --arch=x86_64
 //go:generate go run ./../../ build --generate-index=false --out-dir=./testdata/generated ./testdata/shbang-test.yaml --arch=x86_64
 //go:generate go run ./../../ build --generate-index=false --source-dir=./testdata/go-pqc-bin/ --out-dir=./testdata/generated ./testdata/go-pqc-bin/go-pqc-bin.yaml --arch=x86_64 --git-commit 0000000000000000000000000000000000000000
+//go:generate go run ./../../ build --generate-index=false --source-dir=./testdata/rust-pqc-bin/ --out-dir=./testdata/generated ./testdata/rust-pqc-bin/rust-pqc-bin.yaml --arch=x86_64 --namespace=wolfi --git-commit 0000000000000000000000000000000000000000
 //go:generate curl -s -o ./testdata/py3-seaborn.yaml https://raw.githubusercontent.com/wolfi-dev/os/7a39ac1d0603a3561790ea2201dd8ad7c2b7e51e/py3-seaborn.yaml
 //go:generate curl -s -o ./testdata/systemd.yaml https://raw.githubusercontent.com/wolfi-dev/os/7a39ac1d0603a3561790ea2201dd8ad7c2b7e51e/systemd.yaml
 
@@ -23,9 +24,11 @@ package sca
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"debug/buildinfo"
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"go/version"
@@ -46,6 +49,7 @@ import (
 	"chainguard.dev/apko/pkg/apk/expandapk"
 	"github.com/chainguard-dev/clog/slogtest"
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/mod/semver"
 	"gopkg.in/ini.v1"
 
 	"chainguard.dev/melange/pkg/config"
@@ -495,6 +499,506 @@ func TestGoPQCSca(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRustPQCSca analyzes binaries built by wolfi's rust with cargo auditable,
+// from one workspace: the audit data of each names the crates of all of them.
+func TestRustPQCSca(t *testing.T) {
+	// what the C linker links a Rust binary with
+	libs := []string{"so:ld-linux-x86-64.so.2", "so:libc.so.6", "so:libgcc_s.so.1"}
+	for _, tc := range []struct {
+		apk  string
+		cmd  string
+		want []string
+	}{{
+		// connects with the provider of rustls that uses AWS-LC
+		apk:  "rust-pqc-bin-0.0.1-r0.apk",
+		cmd:  "rust-pqc-tls",
+		want: []string{"PQC-DRAFT-IETF-TLS-MLDSA", "PQC-MLDSA", "PQC-MLKEM", "PQC-RFC-10024"},
+	}, {
+		// connects with the provider that uses ring, and only has the
+		// paths of the other one
+		apk: "rust-pqc-bin-ring-0.0.1-r0.apk",
+		cmd: "rust-pqc-ring",
+	}, {
+		// depends on rustls, and links none of it
+		apk: "rust-pqc-bin-unused-0.0.1-r0.apk",
+		cmd: "rust-pqc-unused",
+	}, {
+		apk:  "rust-pqc-bin-mlkem-0.0.1-r0.apk",
+		cmd:  "rust-pqc-mlkem",
+		want: []string{"PQC-MLKEM"},
+	}, {
+		apk:  "rust-pqc-bin-mldsa-0.0.1-r0.apk",
+		cmd:  "rust-pqc-mldsa",
+		want: []string{"PQC-MLDSA"},
+	}, {
+		apk:  "rust-pqc-bin-slhdsa-0.0.1-r0.apk",
+		cmd:  "rust-pqc-slhdsa",
+		want: []string{"PQC-SLHDSA"},
+	}} {
+		t.Run(tc.apk, func(t *testing.T) {
+			ctx := slogtest.Context(t)
+			th := handleFromApk(ctx, t, "generated/x86_64/"+tc.apk, "rust-pqc-bin/rust-pqc-bin.yaml")
+			defer th.exp.Close()
+
+			got := config.Dependencies{}
+			if err := Analyze(ctx, th, &got); err != nil {
+				t.Fatal(err)
+			}
+			want := config.Dependencies{
+				Runtime:  slices.Concat(tc.want, libs),
+				Provides: []string{"cmd:" + tc.cmd + "=0.0.1-r0"},
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("Analyze(): (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// rustPQCBinary opens the binary that connects with the provider of rustls
+// that uses AWS-LC.
+func rustPQCBinary(t *testing.T) *elf.File {
+	t.Helper()
+	th := handleFromApk(slogtest.Context(t), t, "generated/x86_64/rust-pqc-bin-0.0.1-r0.apk", "rust-pqc-bin/rust-pqc-bin.yaml")
+	t.Cleanup(func() { th.exp.Close() })
+
+	file, err := th.exp.TarFS.Open("usr/bin/rust-pqc-tls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { file.Close() })
+	ef, err := elf.NewFile(file.(io.ReaderAt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ef.Close() })
+	return ef
+}
+
+func TestRustPQCNamespace(t *testing.T) {
+	ef := rustPQCBinary(t)
+
+	// the generate line builds it for wolfi
+	namespace, err := elfPackageOS(ef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if namespace != "wolfi" {
+		t.Errorf("elfPackageOS() = %q, want wolfi", namespace)
+	}
+	got, err := rustPQC(ef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 {
+		t.Error("rustPQC() = none, for a namespace that has the packages")
+	}
+
+	// a namespace whose repositories may not have the packages
+	saved := rustPQCNamespaces
+	t.Cleanup(func() { rustPQCNamespaces = saved })
+	rustPQCNamespaces = []string{"elsewhere"}
+	got, err = rustPQC(ef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Errorf("rustPQC() = %v, for a namespace that may not have the packages", got)
+	}
+}
+
+func TestRustCrates(t *testing.T) {
+	crates, err := rustCrates(rustPQCBinary(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []rustCrate{
+		{Name: "rustls", Version: "0.23.49"},
+		// built into rustls, though the binary links none of it
+		{Name: "ring", Version: "0.17.14"},
+		// compiles AWS-LC, and is not in the binary
+		{Name: "cc", Version: "1.15.0", Kind: "build"},
+	} {
+		if !slices.Contains(crates, want) {
+			t.Errorf("rustCrates() has no %+v", want)
+		}
+	}
+
+	// a Go binary has no audit data
+	th := handleFromApk(slogtest.Context(t), t, "generated/x86_64/go-pqc-bin-0.0.1-r0.apk", "go-pqc-bin/go-pqc-bin.yaml")
+	defer th.exp.Close()
+	file, err := th.exp.TarFS.Open("usr/bin/go-pqc-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	ef, err := elf.NewFile(file.(io.ReaderAt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ef.Close()
+	if crates, err := rustCrates(ef); err != nil || crates != nil {
+		t.Errorf("rustCrates() = %v, %v for a Go binary, want none", crates, err)
+	}
+	if got, err := rustPQC(ef); err != nil || got != nil {
+		t.Errorf("rustPQC() = %v, %v for a Go binary, want none", got, err)
+	}
+}
+
+func TestReadRustAudit(t *testing.T) {
+	deflate := func(data []byte) []byte {
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		if _, err := zw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	audit := `{"packages":[
+		{"name":"cc","version":"1.2.67","source":"registry","kind":"build"},
+		{"name":"demo","version":"0.0.1","source":"local","dependencies":[0,2],"root":true},
+		{"name":"rustls","version":"0.23.49","source":"registry"}
+	]}`
+	got, err := readRustAudit(bytes.NewReader(deflate([]byte(audit))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []rustCrate{
+		{Name: "cc", Version: "1.2.67", Kind: "build"},
+		{Name: "demo", Version: "0.0.1"},
+		{Name: "rustls", Version: "0.23.49"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("readRustAudit(): (-want, +got):\n%s", diff)
+	}
+
+	for name, data := range map[string][]byte{
+		"not compressed": []byte(audit),
+		"cut short":      deflate([]byte(audit))[:40],
+		"not JSON":       deflate([]byte("packages")),
+		"too much":       deflate(append([]byte(`{"packages":[]}`), bytes.Repeat([]byte(" "), rustAuditLimit)...)),
+	} {
+		if got, err := readRustAudit(bytes.NewReader(data)); err == nil {
+			t.Errorf("%s: readRustAudit() = %v, want an error", name, got)
+		}
+	}
+}
+
+func TestPackageMetadataOS(t *testing.T) {
+	// note makes an ELF note, with its name and description padded to a word
+	note := func(order binary.ByteOrder, name string, noteType uint32, desc string) []byte {
+		pad := func(s string) []byte {
+			return append([]byte(s), make([]byte, (4-len(s)%4)%4)...)
+		}
+		header := make([]byte, 12)
+		order.PutUint32(header, uint32(len(name)))
+		order.PutUint32(header[4:], uint32(len(desc)))
+		order.PutUint32(header[8:], noteType)
+		return slices.Concat(header, pad(name), pad(desc))
+	}
+	const (
+		metadata = `{"type":"apk","os":"wolfi","name":"xh","version":"0.26.3-r5","architecture":"x86_64"}`
+		buildID  = 3
+	)
+	le, be := binary.LittleEndian, binary.BigEndian
+
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		order   binary.ByteOrder
+		want    string
+		wantErr bool
+	}{
+		{name: "no notes", order: le},
+		{name: "metadata", data: note(le, "FDO\x00", elfPackageMetadataNote, metadata), order: le, want: "wolfi"},
+		{name: "big-endian", data: note(be, "FDO\x00", elfPackageMetadataNote, metadata), order: be, want: "wolfi"},
+		// as the linker writes it, with a NUL
+		{name: "terminated", data: note(le, "FDO\x00", elfPackageMetadataNote, metadata+"\x00"), order: le, want: "wolfi"},
+		{
+			name:  "after another note",
+			data:  slices.Concat(note(le, "GNU\x00", buildID, "0123456789abcdefghij"), note(le, "FDO\x00", elfPackageMetadataNote, metadata)),
+			order: le,
+			want:  "wolfi",
+		},
+		{name: "another note", data: note(le, "GNU\x00", buildID, "0123456789abcdefghij"), order: le},
+		{name: "another owner", data: note(le, "GNU\x00", elfPackageMetadataNote, metadata), order: le},
+		{name: "another type", data: note(le, "FDO\x00", buildID, metadata), order: le},
+		{name: "no os", data: note(le, "FDO\x00", elfPackageMetadataNote, `{"type":"apk"}`), order: le},
+		{name: "not JSON", data: note(le, "FDO\x00", elfPackageMetadataNote, "wolfi"), order: le, wantErr: true},
+		{name: "cut short", data: note(le, "FDO\x00", elfPackageMetadataNote, metadata)[:40], order: le, wantErr: true},
+		{name: "wrong byte order", data: note(be, "FDO\x00", elfPackageMetadataNote, metadata), order: le, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := packageMetadataOS(tc.data, tc.order)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("packageMetadataOS() error = %v, want an error: %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("packageMetadataOS() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRustPQCPaths(t *testing.T) {
+	var (
+		tls   = []string{"PQC-MLKEM", "PQC-RFC-10024"}
+		mldsa = []string{"PQC-DRAFT-IETF-TLS-MLDSA", "PQC-MLDSA"}
+		all   = slices.Concat(mldsa, tls)
+	)
+	for _, tc := range []struct {
+		name   string
+		crates []rustCrate
+		// the packages of each path
+		want map[string][]string
+	}{
+		{name: "no crates"},
+		{name: "other crates", crates: []rustCrate{{Name: "ring", Version: "0.17.14"}, {Name: "aws-lc-rs", Version: "1.20.0"}}},
+		{
+			name:   "rustls",
+			crates: []rustCrate{{Name: "rustls", Version: "0.23.49"}},
+			want: map[string][]string{
+				"/rustls-0.23.49/src/crypto/aws_lc_rs/": all,
+				"/rustls/src/crypto/aws_lc_rs/":         all,
+			},
+		},
+		{
+			name:   "rustls with ML-DSA",
+			crates: []rustCrate{{Name: "rustls", Version: "0.23.44"}},
+			want: map[string][]string{
+				"/rustls-0.23.44/src/crypto/aws_lc_rs/": all,
+				"/rustls/src/crypto/aws_lc_rs/":         all,
+			},
+		},
+		{
+			name:   "rustls before ML-DSA",
+			crates: []rustCrate{{Name: "rustls", Version: "0.23.43"}},
+			want: map[string][]string{
+				"/rustls-0.23.43/src/crypto/aws_lc_rs/": tls,
+				"/rustls/src/crypto/aws_lc_rs/":         tls,
+			},
+		},
+		{
+			name:   "rustls with X25519MLKEM768",
+			crates: []rustCrate{{Name: "rustls", Version: "0.23.22"}},
+			want: map[string][]string{
+				"/rustls-0.23.22/src/crypto/aws_lc_rs/": tls,
+				"/rustls/src/crypto/aws_lc_rs/":         tls,
+			},
+		},
+		{name: "rustls before X25519MLKEM768", crates: []rustCrate{{Name: "rustls", Version: "0.23.21"}}},
+		{name: "rustls of a build script", crates: []rustCrate{{Name: "rustls", Version: "0.23.49", Kind: "build"}}},
+		{
+			// a path without a version could be of either
+			name:   "two versions of rustls",
+			crates: []rustCrate{{Name: "rustls", Version: "0.21.12"}, {Name: "rustls", Version: "0.23.49"}},
+			want:   map[string][]string{"/rustls-0.23.49/src/crypto/aws_lc_rs/": all},
+		},
+		{
+			name:   "rustls for FIPS",
+			crates: []rustCrate{{Name: "rustls", Version: "0.23.49"}, {Name: "ml-kem", Version: "0.3.8"}, {Name: "aws-lc-fips-sys", Version: "0.14.4"}},
+		},
+		{
+			name:   "FIPS for a build script",
+			crates: []rustCrate{{Name: "ml-kem", Version: "0.3.8"}, {Name: "aws-lc-fips-sys", Version: "0.14.4", Kind: "build"}},
+			want: map[string][]string{
+				"/ml-kem-0.3.8/src/": {"PQC-MLKEM"},
+				"/ml-kem/src/":       {"PQC-MLKEM"},
+			},
+		},
+		{name: "ml-kem of the draft", crates: []rustCrate{{Name: "ml-kem", Version: "0.1.1"}}},
+		{
+			name:   "ml-kem before a release",
+			crates: []rustCrate{{Name: "ml-kem", Version: "0.3.0-rc.1"}},
+			want: map[string][]string{
+				"/ml-kem-0.3.0-rc.1/src/": {"PQC-MLKEM"},
+				"/ml-kem/src/":            {"PQC-MLKEM"},
+			},
+		},
+		{
+			name:   "ml-dsa",
+			crates: []rustCrate{{Name: "ml-dsa", Version: "0.0.4"}},
+			want: map[string][]string{
+				"/ml-dsa-0.0.4/src/": {"PQC-MLDSA"},
+				"/ml-dsa/src/":       {"PQC-MLDSA"},
+			},
+		},
+		{name: "slh-dsa of the draft", crates: []rustCrate{{Name: "slh-dsa", Version: "0.0.3"}}},
+		{
+			name:   "slh-dsa",
+			crates: []rustCrate{{Name: "slh-dsa", Version: "0.2.0"}},
+			want: map[string][]string{
+				"/slh-dsa-0.2.0/src/": {"PQC-SLHDSA"},
+				"/slh-dsa/src/":       {"PQC-SLHDSA"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths, rules := rustPQCPaths(tc.crates)
+			if len(paths) != len(rules) {
+				t.Fatalf("rustPQCPaths() returned %d paths and %d rules", len(paths), len(rules))
+			}
+			var got map[string][]string
+			for i, path := range paths {
+				if got == nil {
+					got = map[string][]string{}
+				}
+				got[path] = append(got[path], rustPQCRules[rules[i]].packages...)
+				slices.Sort(got[path])
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("rustPQCPaths(): (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRustPQCRules(t *testing.T) {
+	// the indicator packages of wolfi-dev/os
+	known := []string{
+		"PQC-DRAFT-IETF-TLS-MLDSA",
+		"PQC-DRAFT-IETF-TLS-MLKEM",
+		"PQC-MLDSA",
+		"PQC-MLKEM",
+		"PQC-RFC-10024",
+		"PQC-SLHDSA",
+	}
+	for i, rule := range rustPQCRules {
+		if rule.crate == "" {
+			t.Errorf("rule %d: no crate", i)
+		}
+		if rule.since != "" && !semver.IsValid("v"+rule.since) {
+			t.Errorf("rule %d: since %q is not a version", i, rule.since)
+		}
+		if strings.HasPrefix(rule.dir, "/") || !strings.HasSuffix(rule.dir, "/") {
+			t.Errorf("rule %d: %q is not a directory of the crate", i, rule.dir)
+		}
+		if len(rule.packages) == 0 {
+			t.Errorf("rule %d: no packages", i)
+		}
+		for _, pkg := range rule.packages {
+			if !slices.Contains(known, pkg) {
+				t.Errorf("rule %d: unknown package %q", i, pkg)
+			}
+		}
+	}
+}
+
+func TestReaderStrings(t *testing.T) {
+	needles := [][]byte{
+		[]byte("/rustls-0.23.49/src/crypto/aws_lc_rs/"),
+		[]byte("/ml-kem-0.3.8/src/"),
+	}
+	const (
+		path  = "/home/build/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rustls-0.23.49/src/crypto/aws_lc_rs/tls13.rs"
+		other = "/home/build/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ml-kem-0.3.8/src/kem.rs"
+		// readerStrings reads this much at a time
+		chunk = 64 << 10
+	)
+	type found struct {
+		needle int
+		offset int64
+	}
+	// find runs readerStrings, and returns what it yields
+	find := func(t *testing.T, r io.Reader) []found {
+		t.Helper()
+		var got []found
+		if err := readerStrings(r, needles, func(needle int, offset int64) {
+			got = append(got, found{needle, offset})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// haystack is size bytes of short strings that hold no needle, with
+	// strs at their offsets
+	haystack := func(size int, strs map[int]string) []byte {
+		data := bytes.Repeat([]byte("/rustls-0.23.49/src/crypto/ring/x.rs\x00"), size/37+1)[:size]
+		for offset, str := range strs {
+			copy(data[offset:], "\x00"+str+"\x00")
+		}
+		return data
+	}
+
+	t.Run("none", func(t *testing.T) {
+		if got := find(t, bytes.NewReader(haystack(3*chunk, nil))); got != nil {
+			t.Errorf("readerStrings() yielded %v, want nothing", got)
+		}
+		if got := find(t, strings.NewReader("")); got != nil {
+			t.Errorf("readerStrings() yielded %v for nothing, want nothing", got)
+		}
+	})
+
+	t.Run("start", func(t *testing.T) {
+		// the first string has no NUL before it
+		want := []found{{0, 0}, {1, int64(len(path)) + 1}}
+		if diff := cmp.Diff(want, find(t, strings.NewReader(path+"\x00"+other)), cmp.AllowUnexported(found{})); diff != "" {
+			t.Errorf("readerStrings(): (-want, +got):\n%s", diff)
+		}
+	})
+
+	t.Run("twice", func(t *testing.T) {
+		// a needle twice in one string, and the string twice
+		twice := path + ":" + path
+		data := haystack(chunk, map[int]string{100: twice, 1000: twice})
+		want := []found{{0, 101}, {0, 101}, {0, 1001}, {0, 1001}}
+		if diff := cmp.Diff(want, find(t, bytes.NewReader(data)), cmp.AllowUnexported(found{})); diff != "" {
+			t.Errorf("readerStrings(): (-want, +got):\n%s", diff)
+		}
+	})
+
+	t.Run("boundaries", func(t *testing.T) {
+		// every position across the first two places that a read ends
+		first := rustPathMax + len(needles[0]) - 1 + chunk
+		for _, boundary := range []int{first, first + chunk} {
+			for offset := boundary - len(path) - 4; offset <= boundary+4; offset++ {
+				data := haystack(boundary+2*chunk, map[int]string{offset: path, 10: other})
+				want := []found{{0, int64(offset) + 1}, {1, 11}}
+				for name, r := range map[string]io.Reader{
+					"all at once": bytes.NewReader(data),
+					"in halves":   iotest.HalfReader(bytes.NewReader(data)),
+					"with an end": iotest.DataErrReader(bytes.NewReader(data)),
+				} {
+					got := find(t, r)
+					slices.SortFunc(got, func(a, b found) int { return a.needle - b.needle })
+					if diff := cmp.Diff(want, got, cmp.AllowUnexported(found{})); diff != "" {
+						t.Fatalf("%s, string at %d: readerStrings(): (-want, +got):\n%s", name, offset, diff)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("long", func(t *testing.T) {
+		// further into a string than a path is long
+		for _, tc := range []struct {
+			before int
+			want   []found
+		}{
+			{before: rustPathMax - 100, want: []found{{0, 1}}},
+			{before: rustPathMax + 100},
+			{before: 3 * chunk},
+		} {
+			data := slices.Concat([]byte{0}, bytes.Repeat([]byte("x"), tc.before), []byte(path), []byte{0})
+			if diff := cmp.Diff(tc.want, find(t, bytes.NewReader(data)), cmp.AllowUnexported(found{})); diff != "" {
+				t.Errorf("%d bytes before: readerStrings(): (-want, +got):\n%s", tc.before, diff)
+			}
+		}
+	})
+
+	t.Run("read error", func(t *testing.T) {
+		failed := errors.New("read failed")
+		r := io.MultiReader(bytes.NewReader(haystack(3*chunk, nil)), iotest.ErrReader(failed))
+		if err := readerStrings(r, needles, func(int, int64) {}); !errors.Is(err, failed) {
+			t.Errorf("readerStrings() = %v, want %v", err, failed)
+		}
+	})
 }
 
 func TestShbangDeps(t *testing.T) {

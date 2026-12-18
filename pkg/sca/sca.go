@@ -17,9 +17,12 @@ package sca
 import (
 	"bufio"
 	"bytes"
+	"compress/zlib"
 	"context"
 	"debug/buildinfo"
 	"debug/elf"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/version"
@@ -36,6 +39,7 @@ import (
 	apkofs "chainguard.dev/apko/pkg/apk/fs"
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/go-pkgconfig"
+	"golang.org/x/mod/semver"
 
 	"chainguard.dev/melange/pkg/config"
 )
@@ -702,6 +706,17 @@ func generateSharedObjectNameDeps(ctx context.Context, hdl SCAHandle, generated 
 			}
 		}
 
+		// post-quantum algorithms and protocols that a non-FIPS Rust binary
+		// implements with the crates that it links
+		pqc, err := rustPQC(ef)
+		if err != nil {
+			log.Warnf("not checking %s for post-quantum cryptography: %v", path, err)
+		}
+		if len(pqc) > 0 {
+			log.Infof("  found post-quantum cryptography in %s: %s", path, strings.Join(pqc, " "))
+			generated.Runtime = append(generated.Runtime, pqc...)
+		}
+
 		// check if it is a go binary
 		buildinfo, err := buildinfo.Read(seekableFile)
 		if err != nil {
@@ -1171,6 +1186,406 @@ func readerContains(r io.Reader, needles [][]byte) ([]bool, error) {
 		}
 		n = copy(buf, buf[n-keep:])
 	}
+}
+
+// rustPQCRule adds dependencies on PQC-* packages to a Rust binary that links
+// code of a crate.
+//
+// A Rust binary has no table of the functions that it links. What survives
+// stripping is where its panics come from: a function that can panic refers
+// to a location, which points to the path of its source file, and the linker
+// drops the location along with a function that nothing reaches. The path of
+// a crate from the registry ends in the crate, its version, and the file:
+//
+//	/home/build/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rustls-0.23.49/src/crypto/aws_lc_rs/tls13.rs
+//
+// So a rule holds for a binary in which something points to a path into the
+// directory of a crate where the code is. The path alone is not enough: the
+// compiler keeps the paths of a whole compilation unit together, and the
+// linker keeps all of them for one that is used.
+//
+// A rule can miss. Code that cannot panic has no location, a build that
+// remaps paths leaves none that say where they are from, and a compiler
+// older than Rust 1.89 does not end the paths with the NUL that tells where
+// they begin.
+type rustPQCRule struct {
+	// crate is the crate, as its registry names it.
+	crate string
+	// dir is the directory of the crate that the code is in, relative to
+	// the crate, with a trailing slash.
+	dir string
+	// since is the first version of the crate that the rule applies to. It
+	// is empty for a rule that applies to all of them.
+	since string
+	// packages are the PQC-* packages of wolfi-dev/os to depend on.
+	packages []string
+}
+
+// rustPQCRules are for crates written in Rust. A binary whose cryptography is
+// a C library gets nothing: OpenSSL as a shared library is its own package,
+// and OpenSSL, AWS-LC or BoringSSL linked statically leave no path.
+var rustPQCRules = []rustPQCRule{
+	// The provider of rustls that uses AWS-LC, which is the default one.
+	// The release notes of rustls 0.23.22: "Support for
+	// post-quantum-secure key exchange using X25519MLKEM768 when using the
+	// aws-lc-rs provider. This is supported by default". That is a group
+	// of RFC 10024. The provider that uses ring has no post-quantum
+	// cryptography.
+	{crate: "rustls", dir: "src/crypto/aws_lc_rs/", since: "0.23.22", packages: []string{"PQC-MLKEM", "PQC-RFC-10024"}},
+	// The release notes of rustls 0.23.44: "Support for post-quantum
+	// secure ML-DSA certificates is now enabled by default in the
+	// aws-lc-rs crypto provider."
+	{crate: "rustls", dir: "src/crypto/aws_lc_rs/", since: "0.23.44", packages: []string{"PQC-DRAFT-IETF-TLS-MLDSA", "PQC-MLDSA"}},
+
+	// The implementations of RustCrypto. ml-kem 0.2.0: "Update to FIPS 203
+	// final". slh-dsa 0.1.0: "Implement changes from FIP 205 Initial
+	// Public Draft -> FIPS 205 Final". ml-dsa began after FIPS 204.
+	{crate: "ml-kem", dir: "src/", since: "0.2.0", packages: []string{"PQC-MLKEM"}},
+	{crate: "ml-dsa", dir: "src/", packages: []string{"PQC-MLDSA"}},
+	{crate: "slh-dsa", dir: "src/", since: "0.1.0", packages: []string{"PQC-SLHDSA"}},
+}
+
+// rustPQCNamespaces are the namespaces of the melange builds whose
+// repositories have the PQC-* packages: wolfi-dev/os, and what Chainguard
+// builds on top of it.
+var rustPQCNamespaces = []string{"chainguard", "wolfi"}
+
+// rustCrate is a crate that a Rust binary was built from.
+type rustCrate struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	// Kind is "build" for a crate that only build scripts and procedural
+	// macros use, which is not in the binary.
+	Kind string `json:"kind"`
+}
+
+// rustAuditLimit is the most audit data that rustCrates reads: far more than
+// the tens of kilobytes that the largest dependency trees take.
+const rustAuditLimit = 8 << 20
+
+// rustCrates returns the crates that the Rust binary ef was built from, or
+// none if cargo auditable did not build it. That is the data which cargo
+// auditable embeds, and melange's cargo/build pipeline builds with it.
+//
+// The data is what the package of the binary depends on, with the features
+// that its workspace is built with, so it names crates that the binary links
+// nothing of: it says which versions to look for, not what is linked.
+func rustCrates(ef *elf.File) ([]rustCrate, error) {
+	sec := ef.Section(".dep-v0")
+	if sec == nil {
+		return nil, nil
+	}
+	crates, err := readRustAudit(sec.Open())
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", sec.Name, err)
+	}
+	return crates, nil
+}
+
+// readRustAudit reads the audit data of cargo auditable, which is
+// zlib-compressed JSON.
+func readRustAudit(r io.Reader) ([]rustCrate, error) {
+	zr, err := zlib.NewReader(r)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	data, err := io.ReadAll(io.LimitReader(zr, rustAuditLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > rustAuditLimit {
+		return nil, fmt.Errorf("more than %d bytes of audit data", rustAuditLimit)
+	}
+
+	var audit struct {
+		Packages []rustCrate `json:"packages"`
+	}
+	if err := json.Unmarshal(data, &audit); err != nil {
+		return nil, err
+	}
+	return audit.Packages, nil
+}
+
+// elfPackageMetadataNote is the type of the note that holds the package
+// metadata of an ELF file, which its owner "FDO" defines in
+// https://systemd.io/ELF_PACKAGE_METADATA/.
+const elfPackageMetadataNote = 0xcafe1a7e
+
+// elfPackageOS returns the "os" of the package metadata of ef, or "" if it
+// has none. melange has the C linker write that note to what it links, with
+// the namespace of the build as "os". The Rust compiler links with the C
+// linker, so the note says who built a Rust binary.
+func elfPackageOS(ef *elf.File) (string, error) {
+	sec := ef.Section(".note.package")
+	if sec == nil {
+		return "", nil
+	}
+	// a few hundred bytes of JSON
+	if sec.Size > 1<<20 {
+		return "", fmt.Errorf("reading %s: %d bytes of notes", sec.Name, sec.Size)
+	}
+	data, err := sec.Data()
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", sec.Name, err)
+	}
+	namespace, err := packageMetadataOS(data, ef.ByteOrder)
+	if err != nil {
+		return "", fmt.Errorf("parsing %s: %w", sec.Name, err)
+	}
+	return namespace, nil
+}
+
+// packageMetadataOS returns the "os" of the package metadata among the ELF
+// notes in data, or "" if there is none.
+func packageMetadataOS(data []byte, order binary.ByteOrder) (string, error) {
+	// Each note is three words, the sizes of its name and its description
+	// and its type, then the name and the description, each padded to a
+	// word.
+	for len(data) >= 12 {
+		nameSize := uint64(order.Uint32(data))
+		descSize := uint64(order.Uint32(data[4:]))
+		noteType := order.Uint32(data[8:])
+		data = data[12:]
+
+		descStart := (nameSize + 3) &^ 3
+		descEnd := descStart + descSize
+		if descEnd > uint64(len(data)) {
+			return "", fmt.Errorf("a note of %d bytes in %d", descEnd, len(data))
+		}
+		if noteType == elfPackageMetadataNote && string(data[:nameSize]) == "FDO\x00" {
+			var metadata struct {
+				OS string `json:"os"`
+			}
+			if err := json.Unmarshal(bytes.TrimRight(data[descStart:descEnd], "\x00"), &metadata); err != nil {
+				return "", err
+			}
+			return metadata.OS, nil
+		}
+		data = data[min((descEnd+3)&^3, uint64(len(data))):]
+	}
+	return "", nil
+}
+
+// rustPQCPaths returns the paths that show the code of rustPQCRules in a
+// binary built from crates, and for each path the index of its rule. A binary
+// built for FIPS has none.
+func rustPQCPaths(crates []rustCrate) (paths []string, rules []int) {
+	// AWS-LC is the only FIPS module that the crates of rustPQCRules use
+	if slices.ContainsFunc(crates, func(crate rustCrate) bool {
+		return crate.Name == "aws-lc-fips-sys" && crate.Kind != "build"
+	}) {
+		return nil, nil
+	}
+
+	for i, rule := range rustPQCRules {
+		// whether the binary was built from the crate, and from no
+		// version of it that is too old
+		built, onlySince := false, true
+		for _, crate := range crates {
+			if crate.Name != rule.crate || crate.Kind == "build" {
+				continue
+			}
+			if rule.since != "" && semver.Compare("v"+crate.Version, "v"+rule.since) < 0 {
+				onlySince = false
+				continue
+			}
+			built = true
+			// the registry, and cargo vendor --versioned-dirs
+			paths = append(paths, "/"+crate.Name+"-"+crate.Version+"/"+rule.dir)
+			rules = append(rules, i)
+		}
+		// cargo vendor, and a git repository, do not name the version
+		if built && onlySince {
+			paths = append(paths, "/"+rule.crate+"/"+rule.dir)
+			rules = append(rules, i)
+		}
+	}
+	return paths, rules
+}
+
+// rustPathMax is the longest path that readerStrings looks back for the
+// start of: PATH_MAX.
+const rustPathMax = 4096
+
+// readerStrings calls yield for each occurrence of a needle in what r reads,
+// with the index of the needle and the offset in r of the NUL-terminated
+// string that the occurrence is in. It skips an occurrence that is more than
+// rustPathMax into its string.
+func readerStrings(r io.Reader, needles [][]byte, yield func(needle int, offset int64)) error {
+	longest := 0
+	for _, needle := range needles {
+		longest = max(longest, len(needle))
+	}
+	if longest == 0 {
+		return nil
+	}
+
+	// buf is a window on r that starts at base. An occurrence is reported
+	// once all of it is in the window, with rustPathMax before it to find
+	// the start of its string in: buf[:searched] is what has been
+	// searched for the start of an occurrence.
+	keep := rustPathMax + longest - 1
+	buf := make([]byte, 0, keep+64<<10)
+	var base int64
+	searched := 0
+	for {
+		n, err := io.ReadFull(r, buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		eof := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if err != nil && !eof {
+			return err
+		}
+
+		// an occurrence that starts at or after limit may be cut short
+		limit := len(buf)
+		if !eof {
+			limit = max(len(buf)-longest+1, searched)
+		}
+		for i, needle := range needles {
+			for from := searched; from < limit; {
+				at := bytes.Index(buf[from:], needle)
+				if at < 0 || from+at >= limit {
+					break
+				}
+				at += from
+				from = at + 1
+				start := bytes.LastIndexByte(buf[:at], 0) + 1
+				if start == 0 && base > 0 || at-start > rustPathMax {
+					continue
+				}
+				yield(i, base+int64(start))
+			}
+		}
+		if eof {
+			return nil
+		}
+
+		searched = limit
+		if drop := len(buf) - keep; drop > 0 {
+			copy(buf, buf[drop:])
+			buf = buf[:keep]
+			base += int64(drop)
+			searched -= drop
+		}
+	}
+}
+
+// elfPointers returns those of addrs that something in ef points to: a
+// relocation, which is how the pointers of a position-independent binary are
+// made, or a word of the data that holds the pointers that need none.
+func elfPointers(ef *elf.File, addrs map[uint64]bool) (map[uint64]bool, error) {
+	wordSize := 8
+	if ef.Class == elf.ELFCLASS32 {
+		wordSize = 4
+	}
+	word := func(b []byte) uint64 {
+		if wordSize == 4 {
+			return uint64(ef.ByteOrder.Uint32(b))
+		}
+		return ef.ByteOrder.Uint64(b)
+	}
+
+	found := map[uint64]bool{}
+	for _, sec := range ef.Sections {
+		// each record of sec is size bytes, and may have an address in its
+		// last word
+		var size int
+		switch {
+		case sec.Flags&elf.SHF_ALLOC == 0:
+			continue
+		case sec.Type == elf.SHT_RELA: //nolint:misspell // relocations with addends
+			// the offset, the type and symbol, and the addend
+			size = 3 * wordSize
+		case sec.Name == ".data.rel.ro", sec.Name == ".rodata" && ef.Type == elf.ET_EXEC:
+			size = wordSize
+		default:
+			continue
+		}
+
+		r := bufio.NewReaderSize(sec.Open(), 64<<10)
+		record := make([]byte, size)
+		for {
+			if _, err := io.ReadFull(r, record); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					break
+				}
+				return nil, fmt.Errorf("reading %s: %w", sec.Name, err)
+			}
+			if addr := word(record[size-wordSize:]); addrs[addr] {
+				found[addr] = true
+			}
+		}
+	}
+	return found, nil
+}
+
+// rustPathLimit is the most paths of the crates of rustPQCRules that rustPQC
+// looks for a pointer to. A crate has one for each of its source files.
+const rustPathLimit = 4096
+
+// rustPQC returns the PQC-* packages for the post-quantum cryptography that
+// the Rust binary ef links, sorted. It returns none for a binary that is not
+// one of Rust, that cargo auditable did not build, that melange did not build
+// for one of rustPQCNamespaces, or that is built for FIPS.
+func rustPQC(ef *elf.File) ([]string, error) {
+	if ef.Section(".dep-v0") == nil {
+		return nil, nil
+	}
+	namespace, err := elfPackageOS(ef)
+	if err != nil || !slices.Contains(rustPQCNamespaces, namespace) {
+		return nil, err
+	}
+	crates, err := rustCrates(ef)
+	if err != nil {
+		return nil, err
+	}
+	paths, rules := rustPQCPaths(crates)
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	// the strings of a Rust binary
+	sec := ef.Section(".rodata")
+	if sec == nil {
+		return nil, errors.New("no .rodata section")
+	}
+	needles := make([][]byte, 0, len(paths))
+	for _, path := range paths {
+		needles = append(needles, []byte(path))
+	}
+
+	// the addresses of the paths, and the rules that each is for
+	addrs := map[uint64]bool{}
+	addrRules := map[uint64][]int{}
+	if err := readerStrings(sec.Open(), needles, func(needle int, offset int64) {
+		addr := sec.Addr + uint64(offset)
+		if len(addrs) < rustPathLimit || addrs[addr] {
+			addrs[addr] = true
+			addrRules[addr] = append(addrRules[addr], rules[needle])
+		}
+	}); err != nil {
+		return nil, fmt.Errorf("reading %s: %w", sec.Name, err)
+	}
+	if len(addrs) == 0 {
+		return nil, nil
+	}
+	live, err := elfPointers(ef, addrs)
+	if err != nil {
+		return nil, err
+	}
+
+	var pkgs []string
+	for addr := range live {
+		for _, rule := range addrRules[addr] {
+			for _, pkg := range rustPQCRules[rule].packages {
+				if !slices.Contains(pkgs, pkg) {
+					pkgs = append(pkgs, pkg)
+				}
+			}
+		}
+	}
+	slices.Sort(pkgs)
+	return pkgs, nil
 }
 
 // TODO(xnox): Note remove this feature flag, once successful

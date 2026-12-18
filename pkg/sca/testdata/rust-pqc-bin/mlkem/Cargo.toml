@@ -1,0 +1,9 @@
+[package]
+name = "rust-pqc-mlkem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ml-kem = { version = "0.3.8", features = ["getrandom"] }

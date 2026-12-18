@@ -18,6 +18,7 @@ package sca
 
 import (
 	"net/http"
+	"slices"
 	"testing"
 
 	"chainguard.dev/apko/pkg/apk/apk"
@@ -214,10 +215,11 @@ func TestAnalyze(t *testing.T) {
 	}
 }
 
-// TestGoPQCPackagesInWolfi checks that Wolfi publishes every package that
-// goPQCRules can make a Go binary depend on. A name that it does not have
-// would make every package that its Go toolchain builds uninstallable.
-func TestGoPQCPackagesInWolfi(t *testing.T) {
+// TestPQCPackagesInWolfi checks that Wolfi publishes every package that
+// goPQCRules and rustPQCRules can make a binary depend on. A name that it
+// does not have would make every package that links such a binary
+// uninstallable.
+func TestPQCPackagesInWolfi(t *testing.T) {
 	for _, arch := range []string{"x86_64", "aarch64"} {
 		t.Run(arch, func(t *testing.T) {
 			url := "https://packages.wolfi.dev/os/" + arch + "/APKINDEX.tar.gz"
@@ -243,11 +245,17 @@ func TestGoPQCPackagesInWolfi(t *testing.T) {
 				published[pkg.Name] = true
 			}
 
+			var pkgs []string
 			for _, rule := range goPQCRules {
-				for _, pkg := range rule.packages {
-					if !published[pkg] {
-						t.Errorf("%s is not in %s", pkg, url)
-					}
+				pkgs = append(pkgs, rule.packages...)
+			}
+			for _, rule := range rustPQCRules {
+				pkgs = append(pkgs, rule.packages...)
+			}
+			slices.Sort(pkgs)
+			for _, pkg := range slices.Compact(pkgs) {
+				if !published[pkg] {
+					t.Errorf("%s is not in %s", pkg, url)
 				}
 			}
 		})

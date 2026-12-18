@@ -79,7 +79,7 @@ checks:
     description: >-
       make test-e2e-unit for one Go package per instance: go generate, then
       go test -tags e2e -race. pkg/sca's go generate builds its testdata
-      packages (linux, linux-rpi, nvidia-driver) from upstream with the
+      packages (linux, linux-rpi, nvidia-driver, rust-pqc-bin) from upstream with the
       bubblewrap runner, trusting the guest's egress CA through
       MELANGE_EXTRA_CA_CERTS.
     environment:
@@ -121,6 +121,9 @@ checks:
         - github.com
         - us.download.nvidia.com
         - raw.githubusercontent.com
+        # pkg/sca's go generate: the crates of testdata/rust-pqc-bin.
+        - index.crates.io
+        - static.crates.io
     script: |
       # go generate writes pkg/sca/testdata/generated, and the checkout's
       # files belong to root, not the build user: work in a clone.

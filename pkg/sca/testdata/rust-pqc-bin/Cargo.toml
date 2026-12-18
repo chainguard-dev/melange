@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Chainguard, Inc
+# SPDX-License-Identifier: Apache-2.0
+[workspace]
+resolver = "3"
+members = ["mldsa", "mlkem", "ring", "slhdsa", "tls", "unused"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# both providers: the one that uses AWS-LC is a default feature
+rustls = { version = "0.23.49", features = ["ring"] }
+
+[profile.release]
+# Each crate is one compilation unit, so that the linker keeps the paths of
+# both providers of rustls for a binary that links either.
+codegen-units = 1

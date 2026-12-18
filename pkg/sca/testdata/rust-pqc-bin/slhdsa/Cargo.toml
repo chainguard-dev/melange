@@ -1,0 +1,11 @@
+[package]
+name = "rust-pqc-slhdsa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rand = "0.10"
+signature = "3"
+slh-dsa = "0.2.0"

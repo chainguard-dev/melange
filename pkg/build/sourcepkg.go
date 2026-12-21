@@ -77,9 +77,11 @@ const (
 
 	// sourceRestoreEnv lets git-checkout restore a checkout from the
 	// git:<commit>.tar.gz a companion placed in --cache-dir instead of
-	// cloning. It is exported only for builds that emit a companion (and,
-	// later, for a rebuild that asks for it), so an ordinary build never
-	// silently switches from a fresh clone to a rebuilt repository.
+	// cloning. fetch uses it to find an expected-none artifact by its
+	// sha256:*.uri URL record. It is exported for builds that emit a companion
+	// and for the steps that --strict-sources-from-cache enables, so an
+	// ordinary build never silently switches from a fresh clone to a rebuilt
+	// repository.
 	sourceRestoreEnv = "MELANGE_SOURCE_RESTORE"
 
 	sourceInstallRoot  = "usr/src"

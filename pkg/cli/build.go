@@ -16,6 +16,7 @@ package cli
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"os"
@@ -61,7 +62,7 @@ func addBuildFlags(fs *pflag.FlagSet, flags *BuildFlags) {
 	fs.BoolVar(&flags.StripOriginName, "strip-origin-name", false, "whether origin names should be stripped (for bootstrap)")
 	fs.StringVar(&flags.OutDir, "out-dir", "./packages/", "directory where packages will be output")
 	fs.BoolVar(&flags.SourcePackage, "source-package", false, "also emit a <package>-source companion carrying the resolved configuration, the source directory and every upstream artifact the build fetched (the source-package annotation overrides this per package)")
-	fs.StringSliceVar(&flags.StrictSourcesFromCache, "strict-sources-from-cache", nil, "step kinds (git-checkout) whose steps take their sources only from --cache-dir; the build fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)")
+	fs.Var(newStrictSourcesValue(&flags.StrictSourcesFromCache), "strict-sources-from-cache", "step kinds (git-checkout, fetch) whose steps take their sources only from --cache-dir; the build fails instead of fetching them (runs: steps and language package managers are not restricted; see docs/BUILD-CACHE.md)")
 	fs.StringSliceVar(&flags.SourceCredentialExemptHosts, "source-credential-exempt-host", nil, "hosts whose Authorization, sent by a git checkout, the -source package does not record as credentials (hosts the caller supplies a credential for itself, such as a mirror of public upstreams); exact match")
 	fs.StringVar(&flags.SourceOutDir, "source-out-dir", "", "directory where -source companions will be output (default: --out-dir)")
 	fs.StringVar(&flags.DependencyLog, "dependency-log", "", "log dependencies to a specified file")
@@ -456,4 +457,54 @@ func BuildCmd(ctx context.Context, archs []apko_types.Architecture, baseOpts ...
 		})
 	}
 	return errg.Wait()
+}
+
+// strictSourcesValue is a pflag string-slice value that keeps an empty
+// --strict-sources-from-cache value. pflag's StringSlice drops an empty value
+// after the first, which would let normalizeStrictSources accept
+// "fetch" followed by "".
+type strictSourcesValue struct {
+	dst     *[]string
+	changed bool
+	empty   bool
+}
+
+func newStrictSourcesValue(dst *[]string) *strictSourcesValue {
+	return &strictSourcesValue{dst: dst}
+}
+
+func (v *strictSourcesValue) Set(s string) error {
+	// The CSV reader folds a multi-line value into its first record and
+	// drops the rest, so a line break must be refused before parsing.
+	if strings.ContainsAny(s, "\r\n") {
+		return errors.New("a value must be one line")
+	}
+	vals := []string{}
+	if s != "" {
+		var err error
+		if vals, err = csv.NewReader(strings.NewReader(s)).Read(); err != nil {
+			return err
+		}
+	} else {
+		v.empty = true
+	}
+	switch {
+	case v.empty:
+		*v.dst = []string{}
+	case !v.changed:
+		*v.dst = vals
+	default:
+		*v.dst = append(*v.dst, vals...)
+	}
+	v.changed = true
+	return nil
+}
+
+func (v *strictSourcesValue) Type() string { return "stringSlice" }
+
+func (v *strictSourcesValue) String() string {
+	if *v.dst == nil {
+		return ""
+	}
+	return "[" + strings.Join(*v.dst, ",") + "]"
 }

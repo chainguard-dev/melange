@@ -373,9 +373,9 @@ func TestGoMsftSca(t *testing.T) {
 	}
 }
 
-func TestGoGeomysSca(t *testing.T) {
+func TestGoGeomysSca124(t *testing.T) {
 	ctx := slogtest.Context(t)
-	th := handleFromApk(ctx, t, "generated/x86_64/go-geomys-bin-0.0.1-r0.apk", "go-fips-bin/go-geomys-bin.yaml")
+	th := handleFromApk(ctx, t, "generated/x86_64/go-geomys-bin-1.24-0.0.1-r0.apk", "go-fips-bin/go-geomys-bin-1.24.yaml")
 	defer th.exp.Close()
 
 	got := config.Dependencies{}
@@ -386,6 +386,30 @@ func TestGoGeomysSca(t *testing.T) {
 	want := config.Dependencies{
 		Runtime: []string{
 			"NIST-CMVP-5247",
+			"NIST-ESV-318",
+		},
+		Provides: []string{
+			"cmd:go-fips-bin=0.0.1-r0",
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Analyze(): (-want, +got):\n%s", diff)
+	}
+}
+
+func TestGoGeomysSca126(t *testing.T) {
+	ctx := slogtest.Context(t)
+	th := handleFromApk(ctx, t, "generated/x86_64/go-geomys-bin-1.26-0.0.1-r0.apk", "go-fips-bin/go-geomys-bin-1.26.yaml")
+	defer th.exp.Close()
+
+	got := config.Dependencies{}
+	if err := Analyze(ctx, th, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	want := config.Dependencies{
+		Runtime: []string{
+			"NIST-CMVP-5581",
 			"NIST-ESV-318",
 		},
 		Provides: []string{

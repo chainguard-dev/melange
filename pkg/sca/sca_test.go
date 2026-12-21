@@ -703,6 +703,67 @@ func TestGoPQCToolchain(t *testing.T) {
 	}
 }
 
+func TestGoCMVPPackages(t *testing.T) {
+	var (
+		cmvp5247 = []string{"NIST-CMVP-5247", "NIST-ESV-318"}
+		cmvp5581 = []string{"NIST-CMVP-5581", "NIST-ESV-318"}
+	)
+	geomys := func(entropy, gofips140 string) []debug.BuildSetting {
+		return []debug.BuildSetting{
+			{Key: "chainguard_go_package", Value: "go-geomys-1.27-1.27.5-r0"},
+			{Key: "chainguard_cryptographic_module", Value: "geomys"},
+			{Key: "chainguard_entropy_source", Value: entropy},
+			{Key: "GOFIPS140", Value: gofips140},
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		settings []debug.BuildSetting
+		want     []string
+	}{
+		{"go-geomys v1.0.0", geomys("geomys", "v1.0.0-c2097c7c"), cmvp5247},
+		{"go-geomys v1.0.0 without entropy source", geomys("", "v1.0.0-c2097c7c"), nil},
+		{"go-geomys v1.26.0", geomys("geomys", "v1.26.0-cd900eea"), cmvp5581},
+		{"go-geomys v1.26.0 without entropy source", geomys("", "v1.26.0-cd900eea"), cmvp5581},
+		{"go-geomys v1.26.0 module only", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "geomys"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+		}, cmvp5581},
+		{"go-msft v1.0.0", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "openssl+geomys"},
+			{Key: "chainguard_entropy_source", Value: "openssl+geomys"},
+			{Key: "GOFIPS140", Value: "v1.0.0-c2097c7c"},
+			{Key: "microsoft_systemcrypto", Value: "1"},
+		}, cmvp5247},
+		{"go-msft v1.26.0", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "openssl+geomys"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+			{Key: "microsoft_systemcrypto", Value: "1"},
+		}, cmvp5581},
+
+		{"snapshot", geomys("geomys", "v1.26.0"), nil},
+		{"latest", geomys("geomys", "latest"), nil},
+		{"unknown module version", geomys("geomys", "v1.27.0-0123abcd"), nil},
+		{"no GOFIPS140", geomys("geomys", ""), nil},
+		{"upstream toolchain v1.0.0", []debug.BuildSetting{{Key: "GOFIPS140", Value: "v1.0.0-c2097c7c"}}, nil},
+		{"upstream toolchain v1.26.0", []debug.BuildSetting{{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"}}, nil},
+		{"wolfi toolchain v1.26.0", []debug.BuildSetting{
+			{Key: "chainguard_go_package", Value: "go-1.27-1.27.5-r0"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+		}, nil},
+		{"other cryptographic module", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "openssl"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, goCMVPPackages(tc.settings)); diff != "" {
+				t.Errorf("goCMVPPackages(): (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestGoPQCPackages(t *testing.T) {
 	const (
 		tlsClient = "crypto/tls.Client"

@@ -77,6 +77,7 @@ melange build [flags]
       --strip-origin-name[=true|false]                          whether origin names should be stripped (for bootstrap)
       --timeout duration                                        default timeout for builds
       --trace string                                            where to write trace output
+      --trace-pipeline-steps[=true|false]                       add a pipelineStep span for each pipeline step that runs, with the step's uses and a SHA-256 hash of its compiled configuration; the hash compares equal only for the same recipe and melange version. Spans are recorded only in the --trace output of melange build or by a tracer provider the calling program installs; melange test has no --trace flag, so there this flag alone writes no trace output
       --vars-file string                                        file to use for preloaded build configuration variables
       --workspace-dir string                                    directory used for the workspace at /home/build
 ```

@@ -183,3 +183,32 @@ func applyAllTest(t *build.Test, opts []build.TestOption) error {
 	}
 	return nil
 }
+
+func TestTracePipelineStepsFlag(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want bool
+	}{
+		{args: nil, want: false},
+		{args: []string{"--trace-pipeline-steps"}, want: true},
+		{args: []string{"--trace-pipeline-steps=false"}, want: false},
+	} {
+		t.Run(fmt.Sprint(tt.args), func(t *testing.T) {
+			flags, _, err := ParseBuildFlags(tt.args)
+			require.NoError(t, err)
+			opts, err := flags.BuildOptions(t.Context())
+			require.NoError(t, err)
+			b := &build.Build{}
+			require.NoError(t, applyAll(b, opts))
+			require.Equal(t, tt.want, b.TracePipelineSteps)
+
+			tflags, _, err := ParseTestFlags(tt.args)
+			require.NoError(t, err)
+			topts, err := tflags.TestOptions(t.Context())
+			require.NoError(t, err)
+			tst := &build.Test{}
+			require.NoError(t, applyAllTest(tst, topts))
+			require.Equal(t, tt.want, tst.TracePipelineSteps)
+		})
+	}
+}

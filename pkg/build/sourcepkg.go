@@ -38,20 +38,26 @@ import (
 	"chainguard.dev/melange/pkg/config"
 )
 
-// A package's complete corresponding source travels as a companion package,
-// <origin>-source, built by melange itself alongside the binaries. It carries
-// everything needed to make the same binaries again: the resolved
-// configuration, the --source-dir overlay (patches, configs, scripts), and
-// every upstream artifact the fetch and git-checkout pipelines downloaded,
-// laid out so that
+// A package's source travels as a companion package, <origin>-source, built
+// by melange itself alongside the binaries. It carries the resolved
+// configuration (the recipe, including every patch, bump and other build
+// step), the --source-dir overlay (patches, configs, scripts), and every
+// upstream artifact the fetch and git-checkout pipelines downloaded, laid out
+// so that
 //
 //	melange build usr/src/<origin>/<origin>.yaml \
 //	  --source-dir usr/src/<origin>/<origin>/ \
 //	  --cache-dir  usr/src/<origin>/upstream/
 //
-// rebuilds it with no network and no access to the build repository. Every
-// APK the build emits carries a manifest of the companion's contents in its
-// control section, which is what ties the binaries to their source.
+// rebuilds it with no access to the build repository. It does not carry
+// dependencies that build steps resolve themselves (for example Go modules,
+// or packages installed with pip, uv or npm), so a rebuild of such a package
+// needs the network to fetch them. Where the ecosystem pins and verifies
+// them (Go's go.sum), the rebuild links the same versions; where a step
+// resolves a version range or upgrades (pip install --upgrade), it may link
+// newer ones. Every APK the build emits carries a manifest of the
+// companion's contents in its control section, which is what ties the
+// binaries to their source.
 const (
 	sourcePackageSuffix = "-source"
 

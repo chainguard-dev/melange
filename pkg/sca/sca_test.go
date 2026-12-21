@@ -360,7 +360,7 @@ func TestGoMsftSca(t *testing.T) {
 			"openssl-config-fipshardened",
 			"so:ld-linux-x86-64.so.2",
 			"so:libc.so.6",
-			"so:libcrypto.so.3",
+			"so:libcrypto.so.4",
 			"so:libdl.so.2",
 			"so:libpthread.so.0",
 		},

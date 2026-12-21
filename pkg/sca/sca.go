@@ -27,6 +27,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"unicode"
@@ -706,9 +707,8 @@ func generateSharedObjectNameDeps(ctx context.Context, hdl SCAHandle, generated 
 		if err != nil {
 			return nil
 		}
-		var dlopen, fipscrypto, fipsgeomys, geomysv1, geomysesv bool
+		var dlopen, fipscrypto bool
 		libcrypto := "so:libcrypto.so.3"
-		geomysesvs := []string{"openssl+geomys", "geomys"}
 		for _, setting := range buildinfo.Settings {
 			// go-msft-1.26 imlements dlopen with cgo
 			if setting.Key == "CGO_ENABLED" && setting.Value == "1" {
@@ -718,19 +718,6 @@ func generateSharedObjectNameDeps(ctx context.Context, hdl SCAHandle, generated 
 			if setting.Key == "chainguard_cryptographic_module" && setting.Value == "openssl+geomys" {
 				dlopen = true
 				fipscrypto = true
-				fipsgeomys = true
-			}
-			// go-geomys-1.27 implements hardened geomysv1
-			if setting.Key == "chainguard_cryptographic_module" && setting.Value == "geomys" {
-				fipsgeomys = true
-			}
-			// Statically linked entropy source
-			if setting.Key == "chainguard_entropy_source" && slices.Contains(geomysesvs, setting.Value) {
-				geomysesv = true
-			}
-			// geomysv1 version detection
-			if setting.Key == "GOFIPS140" && setting.Value == "v1.0.0-c2097c7c" {
-				geomysv1 = true
 			}
 			if setting.Key == "microsoft_systemcrypto" && setting.Value == "1" {
 				fipscrypto = true
@@ -747,11 +734,8 @@ func generateSharedObjectNameDeps(ctx context.Context, hdl SCAHandle, generated 
 			generated.Runtime = append(generated.Runtime, "openssl-config-fipshardened")
 			generated.Runtime = append(generated.Runtime, libcrypto)
 		}
-		// geomysv1 by default or as a fallback
-		if fipsgeomys && geomysesv && geomysv1 {
-			generated.Runtime = append(generated.Runtime, "NIST-CMVP-5247")
-			generated.Runtime = append(generated.Runtime, "NIST-ESV-318")
-		}
+		// the validated Go Cryptographic Module, by default or as a fallback
+		generated.Runtime = append(generated.Runtime, goCMVPPackages(buildinfo.Settings)...)
 
 		// post-quantum algorithms and protocols that a non-FIPS binary
 		// implements with crypto/mlkem, crypto/mldsa and crypto/tls
@@ -772,6 +756,46 @@ func generateSharedObjectNameDeps(ctx context.Context, hdl SCAHandle, generated 
 		return err
 	}
 
+	return nil
+}
+
+// goCMVPPackages returns the NIST-* packages for the validated Go
+// Cryptographic Module that a binary is built with.
+//
+// Only a Chainguard FIPS toolchain gets any: it stamps
+// chainguard_cryptographic_module, which stands for a repository that has the
+// NIST-* packages. go-geomys builds with "geomys", and go-msft with
+// "openssl+geomys" for its fallback when OpenSSL is not used.
+//
+//   - GOFIPS140=v1.0.0-c2097c7c is CMVP #5247. It meets ESV #E318 only when
+//     the toolchain hardens it to seed from the CPU jitter entropy source,
+//     which it records as chainguard_entropy_source.
+//   - GOFIPS140=v1.26.0-cd900eea is CMVP #5581. It always seeds from the CPU
+//     jitter entropy source, ESV #E318.
+func goCMVPPackages(settings []debug.BuildSetting) []string {
+	var module, entropy, gofips140 string
+	for _, setting := range settings {
+		switch setting.Key {
+		case "chainguard_cryptographic_module":
+			module = setting.Value
+		case "chainguard_entropy_source":
+			entropy = setting.Value
+		case "GOFIPS140":
+			gofips140 = setting.Value
+		}
+	}
+	geomys := []string{"openssl+geomys", "geomys"}
+	if !slices.Contains(geomys, module) {
+		return nil
+	}
+	switch gofips140 {
+	case "v1.0.0-c2097c7c":
+		if slices.Contains(geomys, entropy) {
+			return []string{"NIST-CMVP-5247", "NIST-ESV-318"}
+		}
+	case "v1.26.0-cd900eea":
+		return []string{"NIST-CMVP-5581", "NIST-ESV-318"}
+	}
 	return nil
 }
 

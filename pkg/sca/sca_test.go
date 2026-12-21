@@ -360,7 +360,7 @@ func TestGoMsftSca(t *testing.T) {
 			"openssl-config-fipshardened",
 			"so:ld-linux-x86-64.so.2",
 			"so:libc.so.6",
-			"so:libcrypto.so.3",
+			"so:libcrypto.so.4",
 			"so:libdl.so.2",
 			"so:libpthread.so.0",
 		},
@@ -373,9 +373,9 @@ func TestGoMsftSca(t *testing.T) {
 	}
 }
 
-func TestGoGeomysSca(t *testing.T) {
+func TestGoGeomysSca124(t *testing.T) {
 	ctx := slogtest.Context(t)
-	th := handleFromApk(ctx, t, "generated/x86_64/go-geomys-bin-0.0.1-r0.apk", "go-fips-bin/go-geomys-bin.yaml")
+	th := handleFromApk(ctx, t, "generated/x86_64/go-geomys-bin-1.24-0.0.1-r0.apk", "go-fips-bin/go-geomys-bin-1.24.yaml")
 	defer th.exp.Close()
 
 	got := config.Dependencies{}
@@ -386,6 +386,30 @@ func TestGoGeomysSca(t *testing.T) {
 	want := config.Dependencies{
 		Runtime: []string{
 			"NIST-CMVP-5247",
+			"NIST-ESV-318",
+		},
+		Provides: []string{
+			"cmd:go-fips-bin=0.0.1-r0",
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Analyze(): (-want, +got):\n%s", diff)
+	}
+}
+
+func TestGoGeomysSca126(t *testing.T) {
+	ctx := slogtest.Context(t)
+	th := handleFromApk(ctx, t, "generated/x86_64/go-geomys-bin-1.26-0.0.1-r0.apk", "go-fips-bin/go-geomys-bin-1.26.yaml")
+	defer th.exp.Close()
+
+	got := config.Dependencies{}
+	if err := Analyze(ctx, th, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	want := config.Dependencies{
+		Runtime: []string{
+			"NIST-CMVP-5581",
 			"NIST-ESV-318",
 		},
 		Provides: []string{
@@ -698,6 +722,67 @@ func TestGoPQCToolchain(t *testing.T) {
 			got, ok := goPQCToolchain(&buildinfo.BuildInfo{GoVersion: tc.goVersion, Settings: tc.settings})
 			if got != tc.want || ok != (tc.want != "") {
 				t.Errorf("goPQCToolchain() = %q, %v, want %q, %v", got, ok, tc.want, tc.want != "")
+			}
+		})
+	}
+}
+
+func TestGoCMVPPackages(t *testing.T) {
+	var (
+		cmvp5247 = []string{"NIST-CMVP-5247", "NIST-ESV-318"}
+		cmvp5581 = []string{"NIST-CMVP-5581", "NIST-ESV-318"}
+	)
+	geomys := func(entropy, gofips140 string) []debug.BuildSetting {
+		return []debug.BuildSetting{
+			{Key: "chainguard_go_package", Value: "go-geomys-1.27-1.27.5-r0"},
+			{Key: "chainguard_cryptographic_module", Value: "geomys"},
+			{Key: "chainguard_entropy_source", Value: entropy},
+			{Key: "GOFIPS140", Value: gofips140},
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		settings []debug.BuildSetting
+		want     []string
+	}{
+		{"go-geomys v1.0.0", geomys("geomys", "v1.0.0-c2097c7c"), cmvp5247},
+		{"go-geomys v1.0.0 without entropy source", geomys("", "v1.0.0-c2097c7c"), nil},
+		{"go-geomys v1.26.0", geomys("geomys", "v1.26.0-cd900eea"), cmvp5581},
+		{"go-geomys v1.26.0 without entropy source", geomys("", "v1.26.0-cd900eea"), cmvp5581},
+		{"go-geomys v1.26.0 module only", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "geomys"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+		}, cmvp5581},
+		{"go-msft v1.0.0", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "openssl+geomys"},
+			{Key: "chainguard_entropy_source", Value: "openssl+geomys"},
+			{Key: "GOFIPS140", Value: "v1.0.0-c2097c7c"},
+			{Key: "microsoft_systemcrypto", Value: "1"},
+		}, cmvp5247},
+		{"go-msft v1.26.0", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "openssl+geomys"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+			{Key: "microsoft_systemcrypto", Value: "1"},
+		}, cmvp5581},
+
+		{"snapshot", geomys("geomys", "v1.26.0"), nil},
+		{"latest", geomys("geomys", "latest"), nil},
+		{"unknown module version", geomys("geomys", "v1.27.0-0123abcd"), nil},
+		{"no GOFIPS140", geomys("geomys", ""), nil},
+		{"upstream toolchain v1.0.0", []debug.BuildSetting{{Key: "GOFIPS140", Value: "v1.0.0-c2097c7c"}}, nil},
+		{"upstream toolchain v1.26.0", []debug.BuildSetting{{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"}}, nil},
+		{"wolfi toolchain v1.26.0", []debug.BuildSetting{
+			{Key: "chainguard_go_package", Value: "go-1.27-1.27.5-r0"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+		}, nil},
+		{"other cryptographic module", []debug.BuildSetting{
+			{Key: "chainguard_cryptographic_module", Value: "openssl"},
+			{Key: "GOFIPS140", Value: "v1.26.0-cd900eea"},
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, goCMVPPackages(tc.settings)); diff != "" {
+				t.Errorf("goCMVPPackages(): (-want, +got):\n%s", diff)
 			}
 		})
 	}

@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Chainguard, Inc
 # SPDX-License-Identifier: Apache-2.0
 package:
-  name: go-geomys-bin
+  name: go-geomys-bin-1.26
   version: 0.0.1
   epoch: 0
   description: "A tiny fips-like go binary"
 
 environment:
+  environment:
+    GOFIPS140: v1.26.0
   contents:
     repositories:
       - https://apk.cgr.dev/chainguard

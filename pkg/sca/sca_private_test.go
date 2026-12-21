@@ -14,7 +14,8 @@
 
 //go:build sca_private
 
-//go:generate go run ./../../ build --generate-index=false --source-dir=./testdata/go-fips-bin/ --out-dir=./testdata/generated ./testdata/go-fips-bin/go-geomys-bin.yaml --arch=x86_64 --git-commit 0000000000000000000000000000000000000000
+//go:generate go run ./../../ build --generate-index=false --source-dir=./testdata/go-fips-bin/ --out-dir=./testdata/generated ./testdata/go-fips-bin/go-geomys-bin-1.24.yaml --arch=x86_64 --git-commit 0000000000000000000000000000000000000000
+//go:generate go run ./../../ build --generate-index=false --source-dir=./testdata/go-fips-bin/ --out-dir=./testdata/generated ./testdata/go-fips-bin/go-geomys-bin-1.26.yaml --arch=x86_64 --git-commit 0000000000000000000000000000000000000000
 //go:generate go run ./../../ build --generate-index=false --source-dir=./testdata/go-fips-bin/ --out-dir=./testdata/generated ./testdata/go-fips-bin/go-msft-bin.yaml --arch=x86_64 --git-commit 0000000000000000000000000000000000000000
 
 package sca

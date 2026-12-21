@@ -1,0 +1,19 @@
+package:
+  name: cheese
+  version: 6.8
+  epoch: 2
+  description: "a cheesy library"
+
+pipeline:
+  # The first checkout is on a fixed tag, so bump skips it.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/jdk
+      tag: jvmci-25.6-b29
+      expected-commit: foo
+  # Not the first checkout's source: resolved.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/graal
+      tag: vm-${{package.version}}
+      expected-commit: bar

@@ -1,0 +1,20 @@
+package:
+  name: cheese
+  version: 6.8
+  epoch: 2
+  description: "a cheesy library"
+
+pipeline:
+  # The first checkout uses a variable bump does not define, so bump cannot
+  # tell its source and writes the expected commit everywhere, as without a
+  # resolver.
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/crisps
+      tag: v${{package.version}}-${{package.full-version}}
+      expected-commit: foo
+  - uses: git-checkout
+    with:
+      repository: https://example.com/cheese/wine
+      tag: v${{package.version}}
+      expected-commit: baz

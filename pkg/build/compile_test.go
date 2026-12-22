@@ -372,6 +372,20 @@ func Test_stripComments(t *testing.T) {
 		{"#!/bin/bash\nfoo\n# bar\n", "#!/bin/bash\nfoo\n"},
 		{"#!/bin/bash\nfoo\nbar\n", "#!/bin/bash\nfoo\nbar\n"},
 		{"#!/bin/bash\nfoo\n# bar\nbaz\n", "#!/bin/bash\nfoo\nbaz\n"},
+		// The printed runs land in each APK's .melange.yaml, so how the
+		// printer lays out a block after a continued command is part of
+		// the APK's bytes: melange rebuild of an APK an earlier melange
+		// built reports a digest diff if it changes. git-checkout's
+		// cherry-pick and sparse-checkout steps use this form.
+		{
+			"env \\\n    A=1 \\\n    cmd || {\n    msg fail\n    return 1\n}\n",
+			"env \\\n\tA=1 \\\n\tcmd || {\n\tmsg fail\n\treturn 1\n}\n",
+		},
+		// strip's architecture case uses this form.
+		{
+			"case x in\na)  b=1 ;;\n*)  echo fail >&2; exit 1 ;;\nesac\n",
+			"case x in\na) b=1 ;;\n*)\n\techo fail >&2\n\texit 1\n\t;;\nesac\n",
+		},
 	}
 
 	for _, test := range tests {

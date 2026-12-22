@@ -22,7 +22,9 @@ import (
 	"crypto"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +63,87 @@ func TestAPK(t *testing.T) {
 		t.Fatalf("unexpected signature name %s", sigName)
 	}
 	digest, err := HashData(controlData, crypto.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKey, err := os.ReadFile("testdata/" + testPubkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signature.RSAVerifyDigest(digest, crypto.SHA256, sig, pubKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAPKLargeControlSection signs, then expands, an APK whose control
+// section holds an 8 MiB incompressible .melange.yaml, about 16 times the
+// largest control section in Wolfi. APK reads the package with
+// expandapk.Split, as melange sign does, and parseAPK with
+// expandapk.ExpandApk, as melange lint and melange scan do, so this pins that
+// apko's limits on the control section's size accept it.
+func TestAPKLargeControlSection(t *testing.T) {
+	ctx := context.Background()
+	apkPath := filepath.Join(t.TempDir(), "large-control.apk")
+
+	src, err := os.Open(testAPK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	parts, err := expandapk.Split(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(parts[len(parts)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	melangeYAML := make([]byte, 8<<20)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(melangeYAML)
+	modTime := time.Unix(1669683910, 0)
+
+	var control bytes.Buffer
+	zw := gzip.NewWriter(&control)
+	tw := tar.NewWriter(zw)
+	for _, f := range []struct {
+		name string
+		body []byte
+	}{
+		{".PKGINFO", []byte("pkgname = large-control\npkgver = 1.0.0-r0\narch = x86_64\n")},
+		{".melange.yaml", melangeYAML},
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: f.name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(f.body)), ModTime: modTime}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(f.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A control section has no end-of-archive blocks.
+	if err := tw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantControl := bytes.Clone(control.Bytes())
+
+	if err := os.WriteFile(apkPath, append(control.Bytes(), data...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := APK(ctx, apkPath, "testdata/"+testPrivKey); err != nil {
+		t.Fatalf("APK() of a package with a %d-byte control section: %v", len(wantControl), err)
+	}
+
+	gotControl, _, sig, err := parseAPK(ctx, apkPath)
+	if err != nil {
+		t.Fatalf("ExpandApk() of a package with a %d-byte control section: %v", len(wantControl), err)
+	}
+	if !bytes.Equal(gotControl, wantControl) {
+		t.Errorf("control section: got %d bytes, want the %d bytes signed", len(gotControl), len(wantControl))
+	}
+	digest, err := HashData(gotControl, crypto.SHA256)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -206,6 +206,7 @@ checks:
         - apk.cgr.dev
         - cgr.dev # wolfi-base for the install check
         - 9236a389bd48b984df91adc1bc924620.r2.cloudflarestorage.com
+        - blobs.chainreg.dev
         - git.dpkg.org # dpkg
         - www.oberhumer.com # lzo
     shell: bash

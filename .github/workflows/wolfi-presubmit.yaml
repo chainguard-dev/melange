@@ -117,6 +117,7 @@ jobs:
             archive.ubuntu.com:443
             archive.ubuntu.com:80
             azure.archive.ubuntu.com:80
+            blobs.chainreg.dev:443
             broker.actions.githubusercontent.com:443
             cgr.dev:443
             classic.yarnpkg.com:443

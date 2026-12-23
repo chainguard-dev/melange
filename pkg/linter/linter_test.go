@@ -236,6 +236,17 @@ func TestLinters(t *testing.T) {
 	}, {
 		dirFunc: func() string {
 			d := t.TempDir()
+			// "a" sorts before "bin", so it is visited first.
+			assert.NoError(t, os.WriteFile(filepath.Join(d, "a"), []byte("blah"), 0o600))
+			assert.NoError(t, os.MkdirAll(filepath.Join(d, "bin"), 0o700))
+			assert.NoError(t, os.WriteFile(filepath.Join(d, "bin/foo"), []byte("blah"), 0o700))
+			return d
+		},
+		linter: "usrmerge",
+		pass:   false,
+	}, {
+		dirFunc: func() string {
+			d := t.TempDir()
 			assert.NoError(t, os.MkdirAll(filepath.Join(d, filepath.Dir("/sbin")), 0o700))
 			_ = os.Symlink("/sbin", "/dev/null")
 			return d

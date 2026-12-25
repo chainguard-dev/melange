@@ -156,6 +156,17 @@ func Test_MutateWith_ForwardedSameNamedInput(t *testing.T) {
 			"${{inputs.b}}": "bee",
 		},
 	}, {
+		name: "sibling wins over an inherited value of the same name",
+		with: map[string]string{
+			"${{inputs.version}}": "1.0", // inherited from parent
+			"version":             "2.0",
+			"directory":           "/opt/${{inputs.version}}",
+		},
+		wants: map[string]string{
+			"${{inputs.version}}":   "2.0",
+			"${{inputs.directory}}": "/opt/2.0",
+		},
+	}, {
 		name: "multiple forwarded inputs all resolve to parent values",
 		with: map[string]string{
 			"${{inputs.password}}": "pw",
@@ -269,6 +280,59 @@ pipeline:
 		runs := cfg.Pipeline[0].Pipeline[0].Pipeline[0].Pipeline[0].Runs
 		require.Contains(t, runs, "pw=topsecret", "iter %d: runs=%q", i, runs)
 		require.NotContains(t, runs, "${{", "iter %d: unresolved template in runs=%q", i, runs)
+	}
+}
+
+// Functional: a nested pipeline has an input of the same name as its parent. A
+// value in the parent's `with:` refers to the parent's input, and a default of
+// the nested pipeline refers to its own. Pre-fix each took either value,
+// depending on the random map order.
+func Test_CompilePipelines_NestedInputScope(t *testing.T) {
+	ctx := slogtest.Context(t)
+	dir := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
+	}
+	write("parent.yaml", `
+inputs:
+  version:
+    default: ${{package.version}}
+pipeline:
+  - uses: child
+    with:
+      uri: https://example.com/foo-${{inputs.version}}.tar.gz
+      version: tool-2.0
+`)
+	write("child.yaml", `
+inputs:
+  uri:
+    required: true
+  version:
+    default: tool-1.0
+  directory:
+    default: /opt/${{inputs.version}}
+pipeline:
+  - runs: |
+      echo "uri=${{inputs.uri}}" "version=${{inputs.version}}" "directory=${{inputs.directory}}"
+`)
+
+	for i := range 200 {
+		cfg := config.Configuration{
+			Package:  config.Package{Name: "foo", Version: "1.2.3"},
+			Pipeline: []config.Pipeline{{Uses: "parent"}},
+		}
+		c := &Compiled{PipelineDirs: []string{dir}}
+		sm, err := NewSubstitutionMap(&cfg, "", "", nil)
+		require.NoError(t, err)
+
+		require.NoError(t, c.CompilePipelines(ctx, sm, cfg.Pipeline), "iter %d", i)
+
+		// parent -> child -> runs step
+		runs := cfg.Pipeline[0].Pipeline[0].Pipeline[0].Runs
+		require.Contains(t, runs, `"uri=https://example.com/foo-1.2.3.tar.gz"`, "iter %d", i)
+		require.Contains(t, runs, `"version=tool-2.0"`, "iter %d", i)
+		require.Contains(t, runs, `"directory=/opt/tool-2.0"`, "iter %d", i)
 	}
 }
 

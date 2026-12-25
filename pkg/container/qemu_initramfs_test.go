@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -124,6 +125,7 @@ func describeTree(t *testing.T, path string) string {
 	return b.String()
 }
 
+// buildFunc writes an archive to an open file.
 type buildFunc = func(context.Context, apko_types.Architecture, MicrovmConfig, *os.File) error
 
 // initramfsTest runs generateCpioWith in an empty directory, for a user with an
@@ -185,7 +187,15 @@ func (it *initramfsTest) entries(t *testing.T) []string {
 func (it *initramfsTest) generate(t *testing.T, build buildFunc) (string, error) {
 	t.Helper()
 	ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&it.log, nil)))
-	return generateCpioWith(ctx, it.cfg, build)
+	return generateCpioWith(ctx, it.cfg, func(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, save func(writeArchive) error) error {
+		return save(func(w io.WriteCloser) error {
+			out, ok := w.(*archiveFile)
+			if !ok {
+				return fmt.Errorf("the archive goes to a %T", w)
+			}
+			return build(ctx, arch, cfg, out.f)
+		})
+	})
 }
 
 // run generates a guest image, in which a new build gives archive, and checks
@@ -332,8 +342,10 @@ func TestGenerateCpioUntrustedDir(t *testing.T) {
 			}
 		}
 	}
-	withListing := func(listing string, err error) func(*testing.T, *initramfsTest) {
-		return func(t *testing.T, _ *initramfsTest) { fakeListDir(t, listing, err) }
+	withACL := func(attrs []byte, err error) func(*testing.T, *initramfsTest) {
+		return func(t *testing.T, _ *initramfsTest) {
+			fakeACL(t, func(*os.File) ([]byte, error) { return attrs, err })
+		}
 	}
 	move := func(t *testing.T, it *initramfsTest) string {
 		elsewhere := filepath.Join(t.TempDir(), "elsewhere")
@@ -357,12 +369,28 @@ func TestGenerateCpioUntrustedDir(t *testing.T) {
 			geteuid = func() int { return uid }
 			t.Cleanup(func() { geteuid = os.Geteuid })
 		}},
-		{
-			name:  "access control list",
-			setup: withListing("drwx------+ 3 me  staff  96 Dec  1 10:00 /cache\n 0: user:peer inherited allow add_file,search\n", nil),
-			want:  "has an access control list, which may open it to other users: 0: user:peer inherited allow",
-		},
-		{name: "unknown access control list", setup: withListing("", errors.New("no ls")), want: "no ls"},
+		{name: "access control list", setup: withACL(aclResult(aclPresent), nil), want: "has an access control list"},
+		{name: "access control list cannot be read", setup: withACL(nil, errors.New("no permission")), want: "no permission"},
+		{name: "no support for access control lists", setup: withACL(aclResult(aclUnsupported), nil), want: "list is unknown"},
+		{name: "nothing about access control lists", setup: withACL(make([]byte, 64), nil), want: "list is unknown"},
+		{name: "short result", setup: withACL([]byte{}, nil), want: "list is unknown"},
+		{name: "group can write to the directory of the files", want: "is open to other users", setup: func(t *testing.T, it *initramfsTest) {
+			if err := os.Chmod(filepath.Dir(it.path), 0o770); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "access control list of the directory of the files", want: "has an access control list", setup: func(t *testing.T, it *initramfsTest) {
+			files, err := os.Stat(filepath.Dir(it.path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeACL(t, func(f *os.File) ([]byte, error) {
+				if info, err := f.Stat(); err != nil || os.SameFile(info, files) {
+					return aclResult(aclPresent), err
+				}
+				return aclResult(aclNone), nil
+			})
+		}},
 		{name: "symlink", want: "is not a directory", setup: func(t *testing.T, it *initramfsTest) {
 			if err := os.Symlink(move(t, it), it.dir); err != nil {
 				t.Fatal(err)
@@ -401,49 +429,144 @@ func TestGenerateCpioUntrustedDir(t *testing.T) {
 	}
 }
 
-// fakeListDir replaces what ls prints for the cache directory.
-func fakeListDir(t *testing.T, listing string, err error) {
-	t.Helper()
-	old := listDir
-	listDir = func(string) ([]byte, error) { return []byte(listing), err }
-	t.Cleanup(func() { listDir = old })
+// aclResult returns what macOS returns for a directory: the length, the bits of the
+// common attributes, four other groups of bits, then the attributes.
+func aclResult(common uint32) []byte {
+	b := binary.NativeEndian.AppendUint32(nil, 64)
+	b = binary.NativeEndian.AppendUint32(b, common)
+	return append(b, make([]byte, 56)...)
 }
 
-// ls prints one line for a directory without an access control list.
+const (
+	aclNone        = attrReturned | attrUUID
+	aclPresent     = attrReturned | attrUUID | attrACL
+	aclUnsupported = attrReturned
+)
+
+// fakeACL replaces what the kernel says about the access control list of a file.
+func fakeACL(t *testing.T, fake func(f *os.File) ([]byte, error)) {
+	t.Helper()
+	old := aclAttributes
+	aclAttributes = fake
+	t.Cleanup(func() { aclAttributes = old })
+}
+
 func TestGenerateCpioNoACL(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a")
 	it := newInitramfsTest(t)
-	fakeListDir(t, "drwx------@ 3 me  staff  96 Dec  1 10:00 /cache\n", nil)
+	fakeACL(t, func(*os.File) ([]byte, error) { return aclResult(aclNone), nil })
 	it.run(t, good, good)
 	it.run(t, good, good)
 	it.wantBuilds(t, 1)
 }
 
-// The same with a real list, which the new directory inherits.
+// While the runner checks its directory, somebody who can write to the parent moves
+// it away and puts one without an access control list at its path. The runner must
+// judge the directory that it has open.
+func TestGenerateCpioDirReplacedDuringCheck(t *testing.T) {
+	good := testArchive(t, "g", "usr/bin/a")
+	it := newInitramfsTest(t)
+	it.put(t, testCached(testArchive(t, "o", "usr/bin/a")))
+	opened, err := os.Stat(it.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := it.dir + "-moved"
+	checks := 0
+	fakeACL(t, func(f *os.File) ([]byte, error) {
+		if checks++; checks == 1 {
+			if err := os.Rename(it.dir, moved); err != nil {
+				return nil, err
+			}
+			it.put(t, nil)
+		}
+		info, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if os.SameFile(info, opened) {
+			return aclResult(aclPresent), nil
+		}
+		return aclResult(aclNone), nil
+	})
+
+	it.run(t, good, good)
+	it.wantBuilds(t, 1)
+	it.wantLog(t, "has an access control list")
+	if checks != 1 {
+		t.Errorf("%d checks, want 1", checks)
+	}
+	if got := filepath.Dir(it.built); got != it.tmp {
+		t.Errorf("the build wrote to a file in %s, want %s", got, it.tmp)
+	}
+}
+
+// The same as the tests above with real access control lists.
 func TestGenerateCpioInheritedACL(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("only macOS has access control lists that the mode does not show")
 	}
 	good := testArchive(t, "g", "usr/bin/a")
-	it := newInitramfsTest(t)
-	base := filepath.Dir(it.dir)
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		t.Fatal(err)
+	chmod := func(t *testing.T, args ...string) {
+		t.Helper()
+		if out, err := exec.Command("/bin/chmod", args...).CombinedOutput(); err != nil {
+			t.Fatalf("chmod %q: %v: %s", args, err, out)
+		}
 	}
-	if out, err := exec.Command("/bin/chmod", "+a", "everyone allow write,file_inherit,directory_inherit", base).CombinedOutput(); err != nil {
-		t.Fatalf("chmod +a: %v: %s", err, out)
-	}
-	it.run(t, good, good)
-	it.run(t, good, good)
-	it.wantBuilds(t, 2)
-	it.wantLog(t, "has an access control list")
-	info, err := os.Lstat(it.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := info.Mode().Perm(); got != 0o700 {
-		t.Errorf("%s has mode %v, want 0700", it.dir, got)
-	}
+	const acl = "everyone allow write,file_inherit,directory_inherit"
+
+	t.Run("none", func(t *testing.T) {
+		it := newInitramfsTest(t)
+		it.run(t, good, good)
+		it.run(t, good, good)
+		it.wantBuilds(t, 1)
+	})
+	t.Run("inherited", func(t *testing.T) {
+		it := newInitramfsTest(t)
+		base := filepath.Dir(it.dir)
+		if err := os.MkdirAll(base, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		chmod(t, "+a", acl, base)
+		it.run(t, good, good)
+		it.run(t, good, good)
+		it.wantBuilds(t, 2)
+		it.wantLog(t, "has an access control list")
+		info, err := os.Lstat(it.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o700 {
+			t.Errorf("%s has mode %v, want 0700", it.dir, got)
+		}
+	})
+	t.Run("directory of the files", func(t *testing.T) {
+		it := newInitramfsTest(t)
+		it.put(t, testCached(good))
+		chmod(t, "+a", acl, filepath.Dir(it.path))
+		it.run(t, good, good)
+		it.wantBuilds(t, 1)
+		it.wantLog(t, "has an access control list")
+	})
+	t.Run("replaced during the check", func(t *testing.T) {
+		it := newInitramfsTest(t)
+		it.put(t, testCached(good))
+		chmod(t, "+a", acl, it.dir)
+		moved := false
+		fakeACL(t, func(f *os.File) ([]byte, error) {
+			if !moved {
+				moved = true
+				if err := os.Rename(it.dir, it.dir+"-moved"); err != nil {
+					return nil, err
+				}
+				it.put(t, testCached(good))
+			}
+			return fgetACLAttributes(f)
+		})
+		it.run(t, good, good)
+		it.wantBuilds(t, 1)
+		it.wantLog(t, "has an access control list")
+	})
 }
 
 // Once the directory is open, it does not matter what is at its path.
@@ -709,6 +832,120 @@ func TestGenerateCpioCannotStore(t *testing.T) {
 	})
 }
 
+// The disk of the cache can turn out to be full when the archive is written to the
+// new file, or only when that is synced. The archive then goes to the guest image,
+// without a second build. A closed file stands in for the full disk.
+func TestGenerateCpioCacheFull(t *testing.T) {
+	good := testArchive(t, "g", "usr/bin/a")
+	old := testCached(testArchive(t, "o", "usr/bin/a"))
+
+	for _, tt := range []struct {
+		name  string
+		fails func(w *archiveFile) error
+	}{
+		{name: "write", fails: func(w *archiveFile) error {
+			if _, err := w.Write(good[:len(good)/2]); err != nil {
+				return err
+			}
+			w.f.Close()
+			_, err := w.Write(good[len(good)/2:])
+			return err
+		}},
+		{name: "sync", fails: func(w *archiveFile) error {
+			if _, err := w.Write(good); err != nil {
+				return err
+			}
+			w.f.Close()
+			return w.Close()
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			it := newInitramfsTest(t)
+			it.put(t, old)
+			expire(t, it.path)
+			before := describeTree(t, it.path)
+			setups, writes := 0, 0
+			ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&it.log, nil)))
+			guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, save func(writeArchive) error) error {
+				setups++
+				return save(func(w io.WriteCloser) error {
+					if writes++; writes == 1 {
+						return tt.fails(w.(*archiveFile))
+					}
+					// The space of the first file is free again.
+					if got, want := it.entries(t), []string{filepath.Base(it.path)}; !slices.Equal(got, want) {
+						t.Errorf("the cache has %v, want %v", got, want)
+					}
+					if _, err := w.Write(good); err != nil {
+						return err
+					}
+					return w.Close()
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(guest)
+			if setups != 1 || writes != 2 {
+				t.Errorf("%d builds and %d writes, want 1 and 2", setups, writes)
+			}
+			if got := mustRead(t, guest); !bytes.HasPrefix(got, good) || !bytes.HasPrefix(got[len(good):], []byte("070701")) {
+				t.Error("the guest image is not the expected archive followed by more records")
+			}
+			it.wantLog(t, "could not cache base initramfs")
+			if after := describeTree(t, it.path); after != before {
+				t.Errorf("the cached file changed from\n%s\nto\n%s", before, after)
+			}
+		})
+	}
+}
+
+// Something else than a file at the name of the cached file is replaced. To open a
+// FIFO must not block.
+func TestGenerateCpioFIFO(t *testing.T) {
+	good := testArchive(t, "g", "usr/bin/a")
+	it := newInitramfsTest(t)
+	it.put(t, nil)
+	if err := os.Remove(it.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(it.path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// If the runner blocks, this lets it go on.
+	unblock := time.AfterFunc(10*time.Second, func() {
+		t.Error("the runner waits for a writer")
+		if f, err := os.OpenFile(it.path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+	})
+	defer unblock.Stop()
+
+	it.run(t, good, good)
+	it.wantLog(t, "not a regular file")
+	it.run(t, good, good)
+	it.wantBuilds(t, 1)
+}
+
+// Each package configuration has its own file in the same cache.
+func TestGenerateCpioTwoConfigurations(t *testing.T) {
+	it := newInitramfsTest(t)
+	archives := map[string][]byte{
+		"":       testArchive(t, "a", "usr/bin/a"),
+		"strace": testArchive(t, "b", "usr/bin/a", "usr/bin/strace"),
+	}
+	for range 2 {
+		for _, packages := range []string{"", "strace"} {
+			t.Setenv("QEMU_ADDITIONAL_PACKAGES", packages)
+			it.run(t, archives[packages], archives[packages])
+		}
+	}
+	it.wantBuilds(t, 2)
+	if got := it.entries(t); len(got) != 2 {
+		t.Errorf("the cache has %v, want two files", got)
+	}
+}
+
 // The flag comes from the image, not from its old value.
 func TestGenerateCpioNoObservabilityHook(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a")
@@ -748,7 +985,7 @@ func TestWriteInitramfsKeepOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := writeInitramfs(ctx, emptyLayer{}, keepOpen{f}); err != nil {
+	if err := writeInitramfs(ctx, emptyLayer{}, &archiveFile{f: f}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -765,7 +1002,7 @@ func TestWriteInitramfsKeepOpen(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := (keepOpen{f}).Close(); err == nil {
+	if err := (&archiveFile{f: f}).Close(); err == nil {
 		t.Error("Close() = nil for a file that cannot be synced, want an error")
 	}
 }

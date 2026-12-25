@@ -2363,15 +2363,19 @@ func secureDelete(ctx context.Context, path string) {
 }
 
 func generateCpio(ctx context.Context, cfg *Config) (string, error) {
-	return generateCpioWith(ctx, cfg, GenerateBaseInitramfs)
+	return generateCpioWith(ctx, cfg, generateCachedInitramfs, copyFile)
 }
 
 // buildInitramfsFunc writes a base initramfs to outputPath.
 type buildInitramfsFunc func(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, outputPath string) error
 
-// generateCpioWith is generateCpio with the function that builds a missing
-// base initramfs as a parameter, because a real build needs the network.
-func generateCpioWith(ctx context.Context, cfg *Config, build buildInitramfsFunc) (string, error) {
+// copyFileFunc is the type of copyFile.
+type copyFileFunc func(dst io.Writer, src *os.File) (changed bool, err error)
+
+// generateCpioWith is generateCpio with two functions as parameters for tests:
+// the one that builds a missing base initramfs, because a real build needs the
+// network, and the one that copies the base initramfs for the guest.
+func generateCpioWith(ctx context.Context, cfg *Config, build buildInitramfsFunc, copyBase copyFileFunc) (string, error) {
 	modulesDir := os.Getenv("QEMU_KERNEL_MODULES")
 
 	// Check for prebuilt initramfs via environment variable
@@ -2383,7 +2387,7 @@ func generateCpioWith(ctx context.Context, cfg *Config, build buildInitramfsFunc
 		clog.FromContext(ctx).Infof("qemu: using prebuilt base initramfs from QEMU_BASE_INITRAMFS: %s", prebuiltPath)
 
 		// The file belongs to the caller, so it is used even if it is incomplete.
-		return injectRuntimeData(ctx, cfg, modulesDir, prebuiltPath, true)
+		return injectRuntimeData(ctx, cfg, modulesDir, prebuiltPath, true, copyBase)
 	}
 
 	// Fall back to generating or using cached initramfs
@@ -2412,7 +2416,7 @@ func generateCpioWith(ctx context.Context, cfg *Config, build buildInitramfsFunc
 
 	// Check if we can use the cached base initramfs (less than 24h old)
 	if err == nil && time.Since(initramfsInfo.ModTime()) < 24*time.Hour {
-		guestInitramfs, err := injectRuntimeData(ctx, cfg, modulesDir, baseInitramfs, false)
+		guestInitramfs, err := injectRuntimeData(ctx, cfg, modulesDir, baseInitramfs, false, copyBase)
 		if !errors.Is(err, errUnusableInitramfs) {
 			return guestInitramfs, err
 		}
@@ -2426,7 +2430,7 @@ func generateCpioWith(ctx context.Context, cfg *Config, build buildInitramfsFunc
 	if err := build(ctx, cfg.Arch, microvmCfg, baseInitramfs); err != nil {
 		return "", err
 	}
-	return injectRuntimeData(ctx, cfg, modulesDir, baseInitramfs, false)
+	return injectRuntimeData(ctx, cfg, modulesDir, baseInitramfs, false, copyBase)
 }
 
 // MicrovmConfig configures how the microvm initramfs is built.
@@ -2454,10 +2458,24 @@ func DefaultMicrovmConfig() MicrovmConfig {
 // The generated initramfs does NOT contain SSH host keys or kernel modules,
 // those are injected at runtime by the QEMU runner.
 //
-// outputPath is replaced in one step: until the new archive is complete, it
-// stays absent or keeps its earlier content. This does not hold for a symlink,
-// a named pipe or a device, which is written to directly.
+// A new outputPath appears only when the archive is complete. Writing over an
+// existing output is NOT atomic: it is truncated and written in place, so that
+// it keeps its owner, mode and ACL. Until that is done, and after an error, it
+// holds only part of the archive.
 func GenerateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, outputPath string) error {
+	return generateInitramfs(ctx, arch, cfg, outputPath, writeOutputFile)
+}
+
+// generateCachedInitramfs is GenerateBaseInitramfs for the runner's own cache
+// file, which is replaced in one step.
+func generateCachedInitramfs(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, outputPath string) error {
+	return generateInitramfs(ctx, arch, cfg, outputPath, writeCacheFile)
+}
+
+// writeFileFunc creates or replaces the file at path with what write gives it.
+type writeFileFunc func(path string, write func(io.Writer) error) error
+
+func generateInitramfs(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, outputPath string, writeFile writeFileFunc) error {
 	clog.FromContext(ctx).Info("qemu: generating base initramfs")
 
 	// Start with base packages and add any additional packages from configuration
@@ -2500,13 +2518,13 @@ func GenerateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cf
 
 	clog.FromContext(ctx).Debugf("using %s for image layer", layerTarGZ)
 
-	return writeInitramfs(ctx, layer, outputPath)
+	return writeInitramfs(ctx, layer, outputPath, writeFile)
 }
 
-// writeInitramfs converts layer to a CPIO archive and publishes it at
-// outputPath.
-func writeInitramfs(ctx context.Context, layer v1.Layer, outputPath string) error {
-	err := writeFileAtomic(outputPath, func(w io.Writer) error {
+// writeInitramfs converts layer to a CPIO archive and writes it to outputPath
+// with writeFile.
+func writeInitramfs(ctx context.Context, layer v1.Layer, outputPath string, writeFile writeFileFunc) error {
+	err := writeFile(outputPath, func(w io.Writer) error {
 		return apko_cpio.FromLayer(layer, w)
 	})
 	if err != nil {
@@ -2516,29 +2534,47 @@ func writeInitramfs(ctx context.Context, layer v1.Layer, outputPath string) erro
 	return nil
 }
 
-// writeFileAtomic writes a file through a temporary file in the same directory
-// and renames it to path, so that a reader of path never sees part of it. On
-// error, path is unchanged and the temporary file is removed.
+// writeOutputFile writes a file that the user asked for. Whatever exists at
+// path is written in place: a rename would drop its owner and ACL, put a
+// regular file in place of a named pipe or the symlink /dev/stdout, and fail
+// on a file that is a mount point.
+func writeOutputFile(path string, write func(io.Writer) error) error {
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return writeFileAtomic(path, 0o666, write)
+	}
+	return writeFileInPlace(path, write)
+}
+
+// writeCacheFile writes a file that belongs to melange, in one step. If the user
+// made it a symlink, the target is written in place.
 //
-// As with os.Create, a new file gets its mode from the umask and an existing
-// one keeps its mode. A path that is not a regular file, such as a named pipe
-// or the symlink /dev/stdout, is written to directly, because a rename would
-// put a regular file in its place.
-func writeFileAtomic(path string, write func(io.Writer) error) (err error) {
-	perm := os.FileMode(0o666)
-	old, err := os.Lstat(path)
+// The new file can get another owner, group or ACL than the old one, so the old
+// permission bits would not mean the same on it. It is readable by everyone if
+// the old one was, and by its owner only if not.
+func writeCacheFile(path string, write func(io.Writer) error) error {
+	info, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		return writeFileAtomic(path, 0o666, write)
 	case err != nil:
 		return err
-	case !old.Mode().IsRegular():
-		return writeFileDirect(path, write)
+	case !info.Mode().IsRegular():
+		return writeFileInPlace(path, write)
+	case info.Mode().Perm()&0o044 == 0o044:
+		return writeFileAtomic(path, 0o644, write)
 	default:
-		perm = old.Mode().Perm()
+		return writeFileAtomic(path, 0o600, write)
 	}
+}
 
-	// os.CreateTemp would hide the umask, because it always asks for 0600.
-	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp-"+rand.Text())
+// writeFileAtomic writes a file through a temporary file in the same directory
+// and renames it to path, so that a reader of path never sees part of it. On
+// error, path is unchanged and the temporary file is removed. The file gets the
+// mode perm, less the umask.
+func writeFileAtomic(path string, perm os.FileMode, write func(io.Writer) error) (err error) {
+	// The name does not contain the one of path, which can be as long as the
+	// file system allows. os.CreateTemp always asks for mode 0600.
+	tmp := filepath.Join(filepath.Dir(path), ".melange-tmp-"+rand.Text())
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm) // #nosec G304 - new file next to the path the caller asked for
 	if err != nil {
 		return err
@@ -2553,12 +2589,6 @@ func writeFileAtomic(path string, write func(io.Writer) error) (err error) {
 	if err := write(f); err != nil {
 		return err
 	}
-	if old != nil {
-		// The umask may have taken bits that the existing file has.
-		if err := f.Chmod(perm); err != nil {
-			return err
-		}
-	}
 	// Without Sync, a crash of the host can leave the new name on a file whose
 	// data never reached the disk.
 	if err := f.Sync(); err != nil {
@@ -2570,8 +2600,8 @@ func writeFileAtomic(path string, write func(io.Writer) error) (err error) {
 	return os.Rename(tmp, path) // #nosec G703 - from the temporary file created above to the path the caller asked for
 }
 
-// writeFileDirect writes to the file, pipe or device that path leads to.
-func writeFileDirect(path string, write func(io.Writer) error) error {
+// writeFileInPlace writes to the file, pipe or device that path leads to.
+func writeFileInPlace(path string, write func(io.Writer) error) error {
 	f, err := os.Create(path) // #nosec G304 - the path the caller asked for
 	if err != nil {
 		return err
@@ -2591,12 +2621,17 @@ var errUnusableInitramfs = errors.New("unusable base initramfs")
 // record. An unknown number of files may be missing from it.
 var errNoCpioTrailer = errors.New("cpio archive has no complete trailer record")
 
+// errCpioTail means that a CPIO archive is complete, but that the file goes on
+// after it. It can be a legal concatenation of archives, or a rest of an earlier
+// and longer file. Only the first archive has been looked at.
+var errCpioTail = errors.New("unchecked data after the trailer record of the first cpio archive")
+
 // cpioContainsPath reports whether target exists as a record name in the CPIO
 // archive f. CPIO record names are stored without a leading slash.
 //
 // It reads up to the trailer record even after it finds target, and returns an
-// error when there is none. The result is then what the readable part holds.
-// The file offset of f does not change.
+// error when there is none, or when it is not at the end of the file. The result
+// is then what the part up to there holds. The file offset of f does not change.
 func cpioContainsPath(f *os.File, target string) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
@@ -2623,6 +2658,9 @@ func cpioContainsPath(f *os.File, target string) (bool, error) {
 			// If it is missing, records appended to the archive are misaligned.
 			if rec.FilePos > info.Size() {
 				return found, errNoCpioTrailer
+			}
+			if rec.FilePos < info.Size() {
+				return found, errCpioTail
 			}
 			return found, nil
 		}
@@ -2815,9 +2853,9 @@ func getPackageCacheSuffix(packages []string) string {
 // The file exists only briefly until QEMU reads it into memory, at which point it should be deleted.
 //
 // It also sets cfg.ObservabilityHook from the content of the base initramfs. A
-// base that is not a complete archive gives errUnusableInitramfs, or only a
-// warning if allowIncomplete is set.
-func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir, baseInitramfs string, allowIncomplete bool) (string, error) {
+// base that is not exactly one complete archive gives errUnusableInitramfs, or
+// only a warning if allowIncomplete is set.
+func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir, baseInitramfs string, allowIncomplete bool, copyBase copyFileFunc) (string, error) {
 	if cfg.VMHostKeySigner == nil || cfg.VMHostKeyPrivateKeyBytes == nil {
 		return "", fmt.Errorf("VM host key not generated")
 	}
@@ -2844,7 +2882,7 @@ func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir, baseInitram
 	}
 	defer baseFile.Close()
 
-	changed, err := copyFile(combinedInitramfs, baseFile)
+	changed, err := copyBase(combinedInitramfs, baseFile)
 	if err != nil {
 		return "", fmt.Errorf("failed to copy base initramfs: %w", err)
 	}
@@ -2860,7 +2898,7 @@ func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir, baseInitram
 		if !allowIncomplete {
 			return "", fmt.Errorf("%w %s: %w", errUnusableInitramfs, baseInitramfs, err)
 		}
-		clog.FromContext(ctx).Warnf("qemu: base initramfs %s may be incomplete, using it anyway: %v", baseInitramfs, err)
+		clog.FromContext(ctx).Warnf("qemu: base initramfs %s may be incomplete or only partly checked, using it anyway: %v", baseInitramfs, err)
 	}
 
 	// Create u-root CPIO writer for appending additional files

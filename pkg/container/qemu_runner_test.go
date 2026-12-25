@@ -1034,7 +1034,7 @@ func TestInjectRuntimeData(t *testing.T) {
 	}
 
 	// Test injecting SSH keys and modules into initramfs.
-	result, err := injectRuntimeData(ctx, cfg, modulesDir, baseCpio, true)
+	result, err := injectRuntimeData(ctx, cfg, modulesDir, baseCpio, true, copyFile)
 	if err != nil {
 		t.Fatalf("injectRuntimeData failed: %v", err)
 	}

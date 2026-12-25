@@ -2384,13 +2384,16 @@ func generateCpioWith(ctx context.Context, cfg *Config, build func(context.Conte
 		})
 	}
 
-	// Fall back to the cached initramfs, or build one and cache it
+	// Fall back to the cached initramfs, or build one and cache it. Older
+	// versions use melange-guest*.initramfs.cpio, without a digest, in the same
+	// directory. The name differs so that neither touches the file of the other.
+	// A change of the format needs a new name again.
 	additionalPkgs := getAdditionalPackages(ctx)
 	cachePath := filepath.Join(
 		"kernel",
 		cfg.Arch.ToAPK(),
 		"melange-cpio",
-		fmt.Sprintf("melange-guest%s.initramfs.cpio", getPackageCacheSuffix(additionalPkgs)))
+		fmt.Sprintf("melange-guest%s.initramfs.v2", getPackageCacheSuffix(additionalPkgs)))
 
 	return injectRuntimeData(ctx, cfg, modulesDir, func(guest *os.File) error {
 		cacheErr := loadCachedInitramfs(guest, cachePath)
@@ -2401,7 +2404,13 @@ func generateCpioWith(ctx context.Context, cfg *Config, build func(context.Conte
 
 		// Build into the private file, not into the cache: this guest does not
 		// depend on what others do to the cache, and a failed build leaves the
-		// cache alone.
+		// cache alone. A rejected copy must not take up space during the build.
+		if err := guest.Truncate(0); err != nil {
+			return err
+		}
+		if _, err := guest.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
 		microvmCfg := DefaultMicrovmConfig()
 		microvmCfg.AdditionalPackages = additionalPkgs
 		if err := build(ctx, cfg.Arch, microvmCfg, guest.Name()); err != nil {
@@ -2434,34 +2443,14 @@ func copyInitramfs(guest *os.File, path string) (int64, error) {
 	return size, nil
 }
 
-// initramfsDigest returns what follows an archive with the given SHA-256 sum in
-// the cache: a second, small CPIO archive with one file that holds the sum. Its
-// size does not depend on the sum.
-//
-// The digest is part of the cached file so that both always have the same
-// owner, permissions and location. CPIO archives may be concatenated, so an
-// older melange can use the cached file too. A change of the format must change
-// the version in the content.
-func initramfsDigest(sum []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	w := cpio.Newc.Writer(&buf)
-	content := fmt.Sprintf("v1 sha256 %x\n", sum)
-	if err := w.WriteRecord(cpio.StaticFile(".melange-initramfs-digest", content, 0o444)); err != nil {
-		return nil, err
-	}
-	if err := w.WriteRecord(cpio.TrailerRecord); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
 // loadCachedInitramfs copies the archive in the cached file at path to the
-// private file guest, without the digest. On error, guest holds nothing usable.
+// private file guest, without the SHA-256 digest that follows it. On error, guest
+// holds nothing usable.
 //
 // Other processes can write to the cached file at any time, so only the private
 // copy is checked. It matches its digest only if it is a whole archive that
-// storeCachedInitramfs was given: a file that is cut, mixed from two writers or
-// written by an older melange does not.
+// storeCachedInitramfs was given: a file that is cut or mixed from two writers
+// does not.
 func loadCachedInitramfs(guest *os.File, path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -2475,28 +2464,20 @@ func loadCachedInitramfs(guest *os.File, path string) error {
 	if err != nil {
 		return err
 	}
-	digest, err := initramfsDigest(make([]byte, sha256.Size))
-	if err != nil {
+	size -= sha256.Size
+	if size < 0 {
+		return errors.New("it is too short")
+	}
+	digest := make([]byte, sha256.Size)
+	if _, err := guest.ReadAt(digest, size); err != nil {
 		return err
 	}
-	size -= int64(len(digest))
-	if size < 0 {
-		return errors.New("it has no digest")
-	}
-
 	hash := sha256.New()
 	if _, err := io.Copy(hash, io.NewSectionReader(guest, 0, size)); err != nil {
 		return err
 	}
-	want, err := initramfsDigest(hash.Sum(nil))
-	if err != nil {
-		return err
-	}
-	if _, err := guest.ReadAt(digest, size); err != nil {
-		return err
-	}
-	if !bytes.Equal(digest, want) {
-		return errors.New("it has no digest, or its content does not match it")
+	if !bytes.Equal(digest, hash.Sum(nil)) {
+		return errors.New("its content does not match its digest")
 	}
 
 	if err := guest.Truncate(size); err != nil {
@@ -2507,14 +2488,17 @@ func loadCachedInitramfs(guest *os.File, path string) error {
 }
 
 // storeCachedInitramfs writes archive and its digest to the cached file at path.
-// It writes in place, so an existing file keeps its owner, permissions and
-// links. If it stops halfway or another process writes at the same time, the
-// digest does not match and the next run builds the archive again.
+// Both are in one file, so they always have the same owner and permissions.
+//
+// It writes in place, so an existing file keeps its owner and permissions. If it
+// stops halfway or another process writes at the same time, the digest does not
+// match and the next run builds the archive again. It does not follow a symlink,
+// which could lead to a file that is not a cache.
 func storeCachedInitramfs(path string, archive io.Reader) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(path) // #nosec G304 - the runner's own cache file
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o666) // #nosec G302,G304 - the runner's own cache file, with the mode that os.Create gives
 	if err != nil {
 		return err
 	}
@@ -2524,11 +2508,7 @@ func storeCachedInitramfs(path string, archive io.Reader) error {
 	if _, err := io.Copy(io.MultiWriter(f, hash), archive); err != nil {
 		return err
 	}
-	digest, err := initramfsDigest(hash.Sum(nil))
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(digest); err != nil {
+	if _, err := f.Write(hash.Sum(nil)); err != nil {
 		return err
 	}
 	return f.Close()
@@ -2606,15 +2586,18 @@ func GenerateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cf
 		clog.FromContext(ctx).Errorf("failed to create cpio initramfs: %v", err)
 		return err
 	}
-	defer guestInitramfs.Close()
+	return writeInitramfs(ctx, layer, guestInitramfs)
+}
 
-	if err := apko_cpio.FromLayer(layer, guestInitramfs); err != nil {
+// writeInitramfs converts layer to a CPIO archive, writes it to w and closes w.
+func writeInitramfs(ctx context.Context, layer v1.Layer, w io.WriteCloser) error {
+	if err := apko_cpio.FromLayer(layer, w); err != nil {
+		w.Close()
 		clog.FromContext(ctx).Errorf("failed to convert cpio initramfs: %v", err)
 		return err
 	}
-
-	if err := guestInitramfs.Close(); err != nil {
-		return fmt.Errorf("closing initramfs %s: %w", outputPath, err)
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("closing initramfs: %w", err)
 	}
 	return nil
 }

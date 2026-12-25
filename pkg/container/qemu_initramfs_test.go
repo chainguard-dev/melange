@@ -30,6 +30,7 @@ import (
 	apko_types "chainguard.dev/apko/pkg/build/types"
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/clog/slogtest"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/u-root/u-root/pkg/cpio"
 )
 
@@ -104,7 +105,7 @@ func newInitramfsTest(t *testing.T) *initramfsTest {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return &initramfsTest{cfg: cfg, path: filepath.Join(dir, "melange-guest.initramfs.cpio")}
+	return &initramfsTest{cfg: cfg, path: filepath.Join(dir, "melange-guest.initramfs.v2")}
 }
 
 // run generates a guest image, in which a new build gives archive, and checks
@@ -114,6 +115,9 @@ func (it *initramfsTest) run(t *testing.T, archive, want []byte) {
 	ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&it.log, nil)))
 	guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, path string) error {
 		it.builds++
+		if info, err := os.Stat(path); err != nil || info.Size() != 0 {
+			t.Errorf("the build starts with %v, %v, want an empty file", info, err)
+		}
 		return os.WriteFile(path, archive, 0o644)
 	})
 	if err != nil {
@@ -123,9 +127,6 @@ func (it *initramfsTest) run(t *testing.T, archive, want []byte) {
 	got := mustRead(t, guest)
 	if !bytes.HasPrefix(got, want) || !bytes.HasPrefix(got[len(want):], []byte("070701")) {
 		t.Error("the guest image is not the expected archive followed by more records")
-	}
-	if bytes.Contains(got[len(want):], []byte("initramfs-digest")) {
-		t.Error("the guest image contains the digest of the cached file")
 	}
 }
 
@@ -144,7 +145,7 @@ func TestGenerateCpioCache(t *testing.T) {
 		{name: "none", wantBuilds: 1},
 		{name: "whole", cached: cached},
 		{name: "too old", cached: cached, expired: true, wantBuilds: 1},
-		{name: "from an older version", cached: good, wantBuilds: 1},
+		{name: "no digest", cached: good, wantBuilds: 1},
 		{name: "empty", cached: []byte{}, wantBuilds: 1},
 		{name: "zeros", cached: make([]byte, len(cached)), wantBuilds: 1},
 		{name: "half", cached: cached[:len(cached)/2], wantBuilds: 1},
@@ -152,7 +153,6 @@ func TestGenerateCpioCache(t *testing.T) {
 		{name: "stale tail", cached: slices.Concat(cached, cached[len(cached)-1000:]), wantBuilds: 1},
 		{name: "other archive", cached: slices.Concat(other, digest), wantBuilds: 1},
 		{name: "digest only", cached: digest, wantBuilds: 1},
-		{name: "other digest version", cached: slices.Concat(good, bytes.Replace(digest, []byte("v1 "), []byte("v2 "), 1)), wantBuilds: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			it := newInitramfsTest(t)
@@ -192,7 +192,7 @@ func TestLoadCachedInitramfsMix(t *testing.T) {
 		t.Fatalf("the files have %d and %d bytes, want the same", len(a), len(b))
 	}
 
-	cuts := []int{0, len(archives[0]), len(a)}
+	cuts := []int{0, len(archives[0]), len(a) - 16, len(a)}
 	for cut := 1000; cut < len(a); cut += 4096 {
 		cuts = append(cuts, cut)
 	}
@@ -238,65 +238,18 @@ func TestStoreCachedInitramfsTwoWriters(t *testing.T) {
 		{name: "second is longer", second: testArchive(t, "b", "usr/bin/a", "usr/bin/b", "usr/bin/c")},
 		{name: "second is shorter", second: testArchive(t, "b", "usr/bin/a")},
 	} {
-		for _, symlink := range []bool{false, true} {
-			name := tt.name
-			if symlink {
-				name += " through a symlink"
-			}
-			t.Run(name, func(t *testing.T) {
-				it := newInitramfsTest(t)
-				if symlink {
-					if err := os.Symlink(filepath.Join(t.TempDir(), "target"), it.path); err != nil {
-						t.Fatal(err)
-					}
-				}
-				half := len(first) / 2
-				err := storeCachedInitramfs(it.path, io.MultiReader(
-					bytes.NewReader(first[:half]),
-					readerFunc(func([]byte) (int, error) {
-						if err := storeCachedInitramfs(it.path, bytes.NewReader(tt.second)); err != nil {
-							return 0, err
-						}
-						return 0, io.EOF
-					}),
-					bytes.NewReader(first[half:])))
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				it.run(t, good, good)
-				it.run(t, good, good)
-				if it.builds != 1 {
-					t.Errorf("%d builds, want 1", it.builds)
-				}
-			})
-		}
-	}
-}
-
-// A refresh writes to the existing file, which so keeps its owner and ACL too.
-func TestGenerateCpioRefreshKeepsFile(t *testing.T) {
-	good := testArchive(t, "g", "usr/bin/a")
-
-	for _, symlink := range []bool{false, true} {
-		name := "file"
-		if symlink {
-			name = "symlink"
-		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			it := newInitramfsTest(t)
-			file := it.path
-			if symlink {
-				file = filepath.Join(t.TempDir(), "target")
-				if err := os.Symlink(file, it.path); err != nil {
-					t.Fatal(err)
-				}
-			}
-			mustWrite(t, file, testArchive(t, "o", "usr/bin/a", "usr/bin/b"))
-			if err := os.Chmod(file, 0o640); err != nil {
-				t.Fatal(err)
-			}
-			before, err := os.Lstat(file)
+			half := len(first) / 2
+			err := storeCachedInitramfs(it.path, io.MultiReader(
+				bytes.NewReader(first[:half]),
+				readerFunc(func([]byte) (int, error) {
+					if err := storeCachedInitramfs(it.path, bytes.NewReader(tt.second)); err != nil {
+						return 0, err
+					}
+					return 0, io.EOF
+				}),
+				bytes.NewReader(first[half:])))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -306,17 +259,113 @@ func TestGenerateCpioRefreshKeepsFile(t *testing.T) {
 			if it.builds != 1 {
 				t.Errorf("%d builds, want 1", it.builds)
 			}
+		})
+	}
+}
+
+// A refresh writes to the existing file, which so keeps its owner and ACL too.
+func TestGenerateCpioRefreshKeepsFile(t *testing.T) {
+	good := testArchive(t, "g", "usr/bin/a")
+	it := newInitramfsTest(t)
+	mustWrite(t, it.path, testCached(t, testArchive(t, "o", "usr/bin/a", "usr/bin/b")))
+	if err := os.Chmod(it.path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	expire(t, it.path)
+	before, err := os.Lstat(it.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	it.run(t, good, good)
+	it.run(t, good, good)
+	if it.builds != 1 {
+		t.Errorf("%d builds, want 1", it.builds)
+	}
+	after, err := os.Lstat(it.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || after.Mode() != before.Mode() {
+		t.Errorf("the cached file was replaced, or its mode changed from %v to %v", before.Mode(), after.Mode())
+	}
+}
+
+// A run writes neither to the files of an older melange, which may be reading
+// them, nor through a symlink.
+func TestGenerateCpioLeavesOtherFiles(t *testing.T) {
+	good := testArchive(t, "g", "usr/bin/a", observabilityHookSentinel)
+	legacy := testArchive(t, "o", "usr/bin/a")
+
+	for _, tt := range []struct {
+		name       string
+		file       string // in the cache directory
+		symlink    bool
+		wantBuilds int // of two runs
+	}{
+		{name: "legacy file", file: "melange-guest.initramfs.cpio", wantBuilds: 1},
+		{name: "legacy symlink", file: "melange-guest.initramfs.cpio", symlink: true, wantBuilds: 1},
+		{name: "symlink at the new path", file: "melange-guest.initramfs.v2", symlink: true, wantBuilds: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			it := newInitramfsTest(t)
+			link := filepath.Join(filepath.Dir(it.path), tt.file)
+			file := link
+			if tt.symlink {
+				file = filepath.Join(t.TempDir(), "outside")
+				if err := os.Symlink(file, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustWrite(t, file, legacy)
+			sidecar := filepath.Join(filepath.Dir(it.path), "melange-guest.initramfs.cpio.observability")
+			mustWrite(t, sidecar, []byte("false\n"))
+			before, err := os.Lstat(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// A reader that is halfway when the runs start.
+			reader, err := os.Open(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			read := make([]byte, len(legacy)/2)
+			if _, err := io.ReadFull(reader, read); err != nil {
+				t.Fatal(err)
+			}
+
+			it.run(t, good, good)
+			it.run(t, good, good)
+			if it.builds != tt.wantBuilds {
+				t.Errorf("%d builds, want %d", it.builds, tt.wantBuilds)
+			}
+			if !it.cfg.ObservabilityHook {
+				t.Error("ObservabilityHook = false, want true")
+			}
+
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(slices.Concat(read, rest), legacy) {
+				t.Error("the reader did not get the whole file")
+			}
 			after, err := os.Lstat(file)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !os.SameFile(before, after) || after.Mode() != before.Mode() {
-				t.Errorf("the cached file was replaced, or its mode changed from %v to %v", before.Mode(), after.Mode())
+			if !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) || !bytes.Equal(mustRead(t, file), legacy) {
+				t.Error("the file changed")
 			}
-			if info, err := os.Lstat(it.path); err != nil {
-				t.Error(err)
-			} else if got := info.Mode()&os.ModeSymlink != 0; got != symlink {
-				t.Errorf("the cached path is a symlink: %t, want %t", got, symlink)
+			if tt.symlink {
+				if got, err := os.Readlink(link); err != nil || got != file {
+					t.Errorf("Readlink() = %q, %v, want %q", got, err, file)
+				}
+			}
+			if got := string(mustRead(t, sidecar)); got != "false\n" {
+				t.Errorf("the .observability file now holds %q", got)
 			}
 		})
 	}
@@ -389,7 +438,7 @@ func TestGenerateCpioFailedBuild(t *testing.T) {
 		want    string
 	}{
 		{name: "too old", cached: testCached(t, good), expired: true, want: "24 hours"},
-		{name: "from an older version", cached: good, want: "no digest"},
+		{name: "damaged", cached: good, want: "does not match its digest"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			it := newInitramfsTest(t)
@@ -422,50 +471,30 @@ func TestGenerateCpioFailedBuild(t *testing.T) {
 	}
 }
 
-// An older melange boots the whole cached file, and reads the names in it up to
-// the first trailer to find the hook.
-func TestCachedInitramfsForOlderVersions(t *testing.T) {
-	good := testArchive(t, "g", "usr/bin/a", observabilityHookSentinel)
-	path := filepath.Join(t.TempDir(), "cached")
-	cached := testCached(t, good)
-	mustWrite(t, path, cached)
+// emptyLayer is a layer without files.
+type emptyLayer struct{ v1.Layer }
 
-	if found, err := cpioContainsPath(path, observabilityHookSentinel); err != nil || !found {
-		t.Errorf("cpioContainsPath() = %t, %v, want true", found, err)
-	}
-
-	if len(cached)%4 != 0 || len(good)%4 != 0 {
-		t.Errorf("the archives end at %d and %d, want multiples of 4", len(good), len(cached))
-	}
-	var names []string
-	for _, archive := range [][]byte{cached, cached[len(good):]} {
-		err := cpio.ForEachRecord(cpio.Newc.Reader(bytes.NewReader(archive)), func(r cpio.Record) error {
-			names = append(names, r.Name)
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if want := []string{"usr/bin/a", observabilityHookSentinel, ".melange-initramfs-digest"}; !slices.Equal(names, want) {
-		t.Errorf("the archives hold %q, want %q", names, want)
-	}
+func (emptyLayer) Uncompressed() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(nil)), nil
 }
 
-// The hook is looked for in the image, not in what an older melange stored about
-// it, and that file is left alone.
-func TestGenerateCpioIgnoresLegacySidecar(t *testing.T) {
-	good := testArchive(t, "g", observabilityHookSentinel)
-	it := newInitramfsTest(t)
-	mustWrite(t, it.path, testCached(t, good))
-	mustWrite(t, it.path+".observability", []byte("false\n"))
+// failingCloser takes all data, but fails to close.
+type failingCloser struct {
+	bytes.Buffer
+	err error
+}
 
-	it.run(t, good, good)
-	if !it.cfg.ObservabilityHook {
-		t.Error("ObservabilityHook = false, want true")
+func (c *failingCloser) Close() error { return c.err }
+
+// A file system can report a failed write only when the file is closed.
+func TestWriteInitramfsCloseError(t *testing.T) {
+	ctx := clog.WithLogger(t.Context(), slogtest.TestLogger(t))
+	w := &failingCloser{err: errors.New("disk full")}
+	if err := writeInitramfs(ctx, emptyLayer{}, w); !errors.Is(err, w.err) {
+		t.Errorf("writeInitramfs() = %v, want %v", err, w.err)
 	}
-	if got := string(mustRead(t, it.path+".observability")); got != "false\n" {
-		t.Errorf("the .observability file now holds %q", got)
+	if !bytes.Equal(w.Bytes(), testArchive(t, "")) {
+		t.Errorf("wrote %q, want an empty archive", w.Bytes())
 	}
 }
 

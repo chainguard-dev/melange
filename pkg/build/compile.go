@@ -353,10 +353,17 @@ func (c *Compiled) compilePipeline(ctx context.Context, sm *SubstitutionMap, pip
 	if parent != nil {
 		// The values in `with` were written in the parent, so ${{inputs.X}} is the
 		// parent's input X there, even if this pipeline has an X of its own.
-		// Resolve them before the two scopes are merged. A value that the parent
-		// cannot resolve refers to a sibling input and is left to MutateWith.
+		// Resolve them before the two scopes are merged. A name that the parent
+		// does not have refers to a sibling input and is left to MutateWith.
 		for k, v := range with {
-			if resolved, err := util.MutateStringFromMap(parent, v); err == nil {
+			resolved, err := cond.Subst(v, func(name string) (string, error) {
+				ref := fmt.Sprintf("${{%s}}", name)
+				if val, ok := parent[ref]; ok {
+					return val, nil
+				}
+				return ref, nil
+			})
+			if err == nil {
 				with[k] = resolved
 			}
 		}

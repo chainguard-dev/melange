@@ -303,6 +303,8 @@ pipeline:
     with:
       uri: https://example.com/foo-${{inputs.version}}.tar.gz
       version: tool-2.0
+      # One name of the parent and one that only the child has.
+      label: ${{inputs.version}}:${{inputs.directory}}
 `)
 	write("child.yaml", `
 inputs:
@@ -312,9 +314,11 @@ inputs:
     default: tool-1.0
   directory:
     default: /opt/${{inputs.version}}
+  label:
+    required: true
 pipeline:
   - runs: |
-      echo "uri=${{inputs.uri}}" "version=${{inputs.version}}" "directory=${{inputs.directory}}"
+      echo "uri=${{inputs.uri}}" "version=${{inputs.version}}" "directory=${{inputs.directory}}" "label=${{inputs.label}}"
 `)
 
 	for i := range 200 {
@@ -333,6 +337,7 @@ pipeline:
 		require.Contains(t, runs, `"uri=https://example.com/foo-1.2.3.tar.gz"`, "iter %d", i)
 		require.Contains(t, runs, `"version=tool-2.0"`, "iter %d", i)
 		require.Contains(t, runs, `"directory=/opt/tool-2.0"`, "iter %d", i)
+		require.Contains(t, runs, `"label=1.2.3:/opt/tool-2.0"`, "iter %d", i)
 	}
 }
 

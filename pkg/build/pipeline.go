@@ -53,9 +53,21 @@ func (sm *SubstitutionMap) MutateWith(with map[string]string) (map[string]string
 			continue
 		}
 		nk := fmt.Sprintf("${{inputs.%s}}", k)
-		// Resolve against the parent scope; keep raw if not yet in scope (a
-		// sibling input) — the mutation loop below resolves it.
-		if rv, err := util.MutateStringFromMap(nw, v); err == nil {
+		rv, err := cond.Subst(v, func(name string) (string, error) {
+			ref := fmt.Sprintf("${{%s}}", name)
+			// A sibling input wins over an inherited one of the same name, and may
+			// not be in nw yet. Keep it raw: the mutation loop below resolves it.
+			if sibling, ok := strings.CutPrefix(name, "inputs."); ok && sibling != k {
+				if _, ok := with[sibling]; ok {
+					return ref, nil
+				}
+			}
+			if val, ok := nw[ref]; ok {
+				return val, nil
+			}
+			return ref, nil
+		})
+		if err == nil {
 			v = rv
 		}
 		nw[nk] = v

@@ -2363,6 +2363,15 @@ func secureDelete(ctx context.Context, path string) {
 }
 
 func generateCpio(ctx context.Context, cfg *Config) (string, error) {
+	return generateCpioWith(ctx, cfg, GenerateBaseInitramfs)
+}
+
+// buildInitramfsFunc writes a base initramfs to outputPath.
+type buildInitramfsFunc func(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, outputPath string) error
+
+// generateCpioWith is generateCpio with the function that builds a missing
+// base initramfs as a parameter, because a real build needs the network.
+func generateCpioWith(ctx context.Context, cfg *Config, build buildInitramfsFunc) (string, error) {
 	var baseInitramfs string
 
 	// Check for prebuilt initramfs via environment variable
@@ -2373,6 +2382,13 @@ func generateCpio(ctx context.Context, cfg *Config) (string, error) {
 		}
 		clog.FromContext(ctx).Infof("qemu: using prebuilt base initramfs from QEMU_BASE_INITRAMFS: %s", prebuiltPath)
 		baseInitramfs = prebuiltPath
+
+		// The file belongs to the caller, so a failed scan is only a warning.
+		present, err := inspectInitramfs(ctx, baseInitramfs)
+		if err != nil {
+			clog.FromContext(ctx).Warnf("qemu: QEMU_BASE_INITRAMFS file %s may be incomplete, using it anyway: %v", baseInitramfs, err)
+		}
+		cfg.ObservabilityHook = present
 	} else {
 		// Fall back to generating or using cached initramfs
 
@@ -2401,20 +2417,27 @@ func generateCpio(ctx context.Context, cfg *Config) (string, error) {
 		// Check if we can use the cached base initramfs (less than 24h old)
 		useCache := err == nil && time.Since(initramfsInfo.ModTime()) < 24*time.Hour
 
+		if useCache {
+			cfg.ObservabilityHook, err = inspectInitramfs(ctx, baseInitramfs)
+			if err != nil {
+				// For example, an older melange stopped while it wrote the file.
+				clog.FromContext(ctx).Warnf("qemu: rebuilding unusable cached base initramfs %s: %v", baseInitramfs, err)
+				useCache = false
+			}
+		}
+
 		if !useCache {
 			microvmCfg := DefaultMicrovmConfig()
 			microvmCfg.AdditionalPackages = additionalPkgs
-			err = GenerateBaseInitramfs(ctx, cfg.Arch, microvmCfg, baseInitramfs)
-			if err != nil {
+			if err := build(ctx, cfg.Arch, microvmCfg, baseInitramfs); err != nil {
 				return "", err
+			}
+			cfg.ObservabilityHook, err = inspectInitramfs(ctx, baseInitramfs)
+			if err != nil {
+				return "", fmt.Errorf("inspecting new base initramfs %s: %w", baseInitramfs, err)
 			}
 		}
 	}
-
-	// Detect whether the observability hook is present. We cache the result in
-	// a sidecar file (<cpio>.observability) so we only scan the archive once
-	// per cached initramfs rather than on every melange invocation.
-	cfg.ObservabilityHook = observabilityHookPresent(ctx, baseInitramfs)
 
 	// Inject SSH host keys and modules
 	return injectRuntimeData(ctx, cfg, os.Getenv("QEMU_KERNEL_MODULES"), baseInitramfs)
@@ -2444,6 +2467,9 @@ func DefaultMicrovmConfig() MicrovmConfig {
 //
 // The generated initramfs does NOT contain SSH host keys or kernel modules,
 // those are injected at runtime by the QEMU runner.
+//
+// outputPath is replaced in one step: until the new archive is complete, it
+// stays absent or keeps its earlier content.
 func GenerateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, outputPath string) error {
 	clog.FromContext(ctx).Info("qemu: generating base initramfs")
 
@@ -2487,81 +2513,141 @@ func GenerateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cf
 
 	clog.FromContext(ctx).Debugf("using %s for image layer", layerTarGZ)
 
-	guestInitramfs, err := os.Create(outputPath) // #nosec G304 - Creating initramfs in build output
+	return writeInitramfs(ctx, layer, outputPath)
+}
+
+// writeInitramfs converts layer to a CPIO archive and publishes it at
+// outputPath.
+func writeInitramfs(ctx context.Context, layer v1.Layer, outputPath string) error {
+	err := writeFileAtomic(outputPath, 0o644, func(w io.Writer) error {
+		return apko_cpio.FromLayer(layer, w)
+	})
 	if err != nil {
-		clog.FromContext(ctx).Errorf("failed to create cpio initramfs: %v", err)
-		return err
+		clog.FromContext(ctx).Errorf("failed to write cpio initramfs: %v", err)
+		return fmt.Errorf("writing initramfs %s: %w", outputPath, err)
 	}
-	defer guestInitramfs.Close()
-
-	if err := apko_cpio.FromLayer(layer, guestInitramfs); err != nil {
-		clog.FromContext(ctx).Errorf("failed to convert cpio initramfs: %v", err)
-		return err
-	}
-
 	return nil
 }
 
+// writeFileAtomic writes a file through a temporary file in the same directory
+// and renames it to path, so that a reader of path never sees part of it. On
+// error, path is unchanged and the temporary file is removed.
+func writeFileAtomic(path string, perm os.FileMode, write func(io.Writer) error) (err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close() // a second Close is harmless
+			os.Remove(f.Name())
+		}
+	}()
+
+	if err := write(f); err != nil {
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		return err
+	}
+	// Without Sync, a crash of the host can leave the new name on a file whose
+	// data never reached the disk.
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// errNoCpioTrailer means that a CPIO archive ends before its trailer record,
+// so an unknown number of files is missing from it.
+var errNoCpioTrailer = errors.New("cpio archive has no trailer record")
+
 // cpioContainsPath reports whether target exists as a record name in the CPIO
-// archive at cpioFile. CPIO record names are stored without a leading slash.
-func cpioContainsPath(cpioFile, target string) (bool, error) {
-	f, err := os.Open(cpioFile) // #nosec G304,G703 - cpio path is internally computed/cached, not user-supplied
+// archive f. CPIO record names are stored without a leading slash.
+//
+// It reads up to the trailer record even after it finds target, and returns an
+// error when there is none. The result is then what the readable part holds.
+func cpioContainsPath(f *os.File, target string) (bool, error) {
+	rr, err := cpio.Newc.NewFileReader(f)
+	if err != nil {
+		return false, err
+	}
+	// EOFReader reports the trailer record and a premature end of the file both
+	// as io.EOF. Only the reader that it wraps tells them apart.
+	if eof, ok := rr.(cpio.EOFReader); ok {
+		rr = eof.RecordReader
+	}
+
+	found := false
+	for {
+		rec, err := rr.ReadRecord()
+		if errors.Is(err, io.EOF) {
+			return found, errNoCpioTrailer
+		}
+		if err != nil {
+			return found, err
+		}
+		if rec.Name == cpio.Trailer {
+			return found, nil
+		}
+		if rec.Name == target {
+			found = true
+		}
+	}
+}
+
+// observabilitySidecar returns the content of the sidecar file for a complete
+// archive. The size and modification time bind it to that one archive.
+func observabilitySidecar(info fs.FileInfo, present bool) string {
+	return fmt.Sprintf("%t size=%d mtime=%d\n", present, info.Size(), info.ModTime().UnixNano())
+}
+
+// inspectInitramfs reports whether the observability hook is present in the
+// CPIO archive at cpioFile, and returns an error when the archive is not
+// complete. The result for a complete archive is cached in a sidecar file
+// (<cpioFile>.observability), so each archive is only scanned once.
+func inspectInitramfs(ctx context.Context, cpioFile string) (bool, error) {
+	f, err := os.Open(cpioFile) // #nosec G304,G703 - cpio path is internally computed/cached or set by the user
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 
-	rr, err := cpio.Newc.NewFileReader(f)
+	// From the open file and before the scan: cpioFile may be replaced at any
+	// time, and the sidecar must describe the archive that was scanned.
+	info, err := f.Stat()
 	if err != nil {
 		return false, err
 	}
 
-	errFound := errors.New("found")
-	err = cpio.ForEachRecord(rr, func(r cpio.Record) error {
-		if r.Name == target {
-			return errFound
-		}
-		return nil
-	})
-	if errors.Is(err, errFound) {
-		return true, nil
-	}
-	return false, err
-}
-
-// observabilityHookPresent reports whether the observability hook is present in
-// the CPIO archive at cpioFile. The result is cached in a sidecar file
-// (<cpioFile>.observability) so the archive is only scanned once per cached
-// initramfs. Subsequent calls just read the tiny sidecar.
-func observabilityHookPresent(ctx context.Context, cpioFile string) bool {
+	// A sidecar that is for another archive, or in the format of an older
+	// melange, matches neither and is ignored.
 	sidecar := cpioFile + ".observability"
-
-	// Use the cached result when the sidecar is at least as new as the CPIO.
-	cpioInfo, cpioErr := os.Stat(cpioFile)      // #nosec G304,G703 - cpio path is internally computed/cached
-	sidecarInfo, sidecarErr := os.Stat(sidecar) // #nosec G304,G703 - sidecar path is derived from cpioFile
-	if cpioErr == nil && sidecarErr == nil && !sidecarInfo.ModTime().Before(cpioInfo.ModTime()) {
-		data, err := os.ReadFile(sidecar) // #nosec G304,G703 - sidecar path is derived from cpioFile
-		if err == nil {
-			return strings.TrimSpace(string(data)) == "true"
+	if data, err := os.ReadFile(sidecar); err == nil { // #nosec G304,G703 - sidecar path is derived from cpioFile
+		switch string(data) {
+		case observabilitySidecar(info, true):
+			return true, nil
+		case observabilitySidecar(info, false):
+			return false, nil
 		}
 	}
 
-	// Sidecar missing or stale — scan the archive.
-	present, err := cpioContainsPath(cpioFile, observabilityHookSentinel)
+	present, err := cpioContainsPath(f, observabilityHookSentinel)
 	if err != nil {
-		clog.FromContext(ctx).Debugf("qemu: could not inspect initramfs for observability hook: %v", err)
-		return false
+		return present, fmt.Errorf("scanning initramfs: %w", err)
 	}
 
-	// Write the sidecar so future invocations skip the scan.
-	val := "false"
-	if present {
-		val = "true"
-	}
-	if err := os.WriteFile(sidecar, []byte(val+"\n"), 0o600); err != nil { // #nosec G304,G703 - sidecar path is derived from cpioFile
+	err = writeFileAtomic(sidecar, 0o600, func(w io.Writer) error {
+		_, err := io.WriteString(w, observabilitySidecar(info, present))
+		return err
+	})
+	if err != nil {
 		clog.FromContext(ctx).Debugf("qemu: could not write observability sidecar: %v", err)
 	}
-	return present
+	return present, nil
 }
 
 // getAdditionalPackages parses and validates the QEMU_ADDITIONAL_PACKAGES environment variable.

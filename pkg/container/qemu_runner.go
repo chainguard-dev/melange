@@ -2539,8 +2539,8 @@ func writeFileAtomic(path string, perm os.FileMode, write func(io.Writer) error)
 	}
 	defer func() {
 		if err != nil {
-			f.Close() // a second Close is harmless
-			os.Remove(f.Name())
+			f.Close()           // a second Close is harmless
+			os.Remove(f.Name()) // #nosec G703 - the temporary file created above
 		}
 	}()
 
@@ -2558,7 +2558,7 @@ func writeFileAtomic(path string, perm os.FileMode, write func(io.Writer) error)
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return os.Rename(f.Name(), path) // #nosec G703 - from the temporary file created above to the path the caller asked for
 }
 
 // errNoCpioTrailer means that a CPIO archive ends before its trailer record,

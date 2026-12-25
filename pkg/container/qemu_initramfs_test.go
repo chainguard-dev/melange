@@ -54,12 +54,17 @@ func testArchive(t *testing.T, fill string, names ...string) []byte {
 	return buf.Bytes()
 }
 
-func testDigest(archive []byte) []byte { return fmt.Appendf(nil, "%x", sha256.Sum256(archive)) }
+// cached returns the content of a cache file.
+func cached(archive []byte) []byte {
+	return fmt.Appendf(nil, "sha256:%x\n%s", sha256.Sum256(archive), archive)
+}
+
+type buildFunc = func(context.Context, apko_types.Architecture, MicrovmConfig, *os.File) error
 
 // initramfsTest runs generateCpioWith in an empty directory.
 type initramfsTest struct {
 	cfg    *Config
-	path   string // of the cached file
+	path   string // of the cache file
 	tmp    string // TMPDIR
 	builds atomic.Int32
 	log    bytes.Buffer
@@ -70,7 +75,7 @@ func newInitramfsTest(t *testing.T) *initramfsTest {
 	t.Chdir(t.TempDir())
 	it := &initramfsTest{cfg: testConfigWithSSHKeys(t), tmp: t.TempDir()}
 	it.cfg.Arch = apko_types.ParseArchitecture("x86_64")
-	it.path = "kernel/x86_64/melange-cpio/melange-guest.initramfs.cpio"
+	it.path = "kernel/x86_64/melange-cpio/melange-guest.initramfs.v2"
 	t.Setenv("QEMU_BASE_INITRAMFS", "")
 	t.Setenv("QEMU_ADDITIONAL_PACKAGES", "")
 	t.Setenv("QEMU_KERNEL_MODULES", "")
@@ -78,31 +83,21 @@ func newInitramfsTest(t *testing.T) *initramfsTest {
 	return it
 }
 
-// put makes a cached image and its digest, unless they are nil.
-func (it *initramfsTest) put(t *testing.T, image, digest []byte) {
+// put writes the cache file. The time of an expired one is 25 hours ago.
+func (it *initramfsTest) put(t *testing.T, data []byte, expired bool) {
 	t.Helper()
-	err := os.MkdirAll(filepath.Dir(it.path), 0o755)
-	if image != nil {
-		err = errors.Join(err, os.WriteFile(it.path, image, 0o644))
-	}
-	if digest != nil {
-		err = errors.Join(err, os.WriteFile(it.path+".sha256", digest, 0o644))
+	err := errors.Join(os.MkdirAll(filepath.Dir(it.path), 0o755), os.WriteFile(it.path, data, 0o644))
+	if expired {
+		old := time.Now().Add(-25 * time.Hour)
+		err = errors.Join(err, os.Chtimes(it.path, old, old))
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (it *initramfsTest) expire(t *testing.T) {
-	t.Helper()
-	old := time.Now().Add(-25 * time.Hour)
-	if err := os.Chtimes(it.path, old, old); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // builder returns a build that writes archive and calls between halfway.
-func (it *initramfsTest) builder(archive []byte, between func() error) func(context.Context, apko_types.Architecture, MicrovmConfig, *os.File) error {
+func (it *initramfsTest) builder(archive []byte, between func() error) buildFunc {
 	return func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, out *os.File) error {
 		it.builds.Add(1)
 		half := len(archive) / 2
@@ -119,30 +114,41 @@ func (it *initramfsTest) builder(archive []byte, between func() error) func(cont
 
 func nothing() error { return nil }
 
-// run generates a guest image. It checks that the image is want followed by the
-// records that are added at run time, and that no temporary file is left.
+func (it *initramfsTest) context(t *testing.T) context.Context {
+	return clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&it.log, &slog.HandlerOptions{Level: slog.LevelDebug})))
+}
+
+// run generates a guest image with a build that writes archive, and checks that it is
+// want followed by the runtime records.
 func (it *initramfsTest) run(t *testing.T, want, archive []byte, between func() error) {
 	t.Helper()
-	ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&it.log, nil)))
-	guest, err := generateCpioWith(ctx, it.cfg, it.builder(archive, between))
+	guest, err := generateCpioWith(it.context(t), it.cfg, it.builder(archive, between), io.Copy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGuest(t, guest, want)
+	checkGuest(t, it.cfg, guest, want)
 }
 
-// checkGuest checks a guest image and removes it.
-func checkGuest(t *testing.T, guest string, want []byte) {
+// checkGuest checks that a guest image is one of the archives followed by the runtime
+// records for cfg, and removes it.
+func checkGuest(t *testing.T, cfg *Config, guest string, archives ...[]byte) {
 	t.Helper()
-	got, err := os.ReadFile(guest)
+	records, err := injectRuntimeData(t.Context(), &Config{
+		VMHostKeySigner:          cfg.VMHostKeySigner,
+		VMHostKeyPublic:          cfg.VMHostKeyPublic,
+		VMHostKeyPrivateKeyBytes: cfg.VMHostKeyPrivateKeyBytes,
+	}, "", func(*os.File) error { return nil })
 	if err != nil {
 		t.Error(err)
+		return
 	}
-	if !bytes.HasPrefix(got, want) || !bytes.HasPrefix(got[len(want):], []byte("070701")) {
-		t.Error("the guest image is not the expected archive followed by more records")
-	}
-	if err := os.Remove(guest); err != nil {
+	got, err := os.ReadFile(guest)
+	tail, err2 := os.ReadFile(records)
+	if err := errors.Join(err, err2, os.Remove(guest), os.Remove(records)); err != nil {
 		t.Error(err)
+	}
+	if !slices.ContainsFunc(archives, func(archive []byte) bool { return bytes.Equal(got, slices.Concat(archive, tail)) }) {
+		t.Error("the guest image is not a whole archive followed by the runtime records")
 	}
 }
 
@@ -153,14 +159,26 @@ func (it *initramfsTest) wantBuilds(t *testing.T, want int32) {
 	}
 }
 
-// wantFiles checks that there is a cached file with a digest, and nothing else in the
-// cache directory or TMPDIR.
-func (it *initramfsTest) wantFiles(t *testing.T) {
+// wantCache checks the content of the cache file, and that there is no other file in
+// its directory or in TMPDIR.
+func (it *initramfsTest) wantCache(t *testing.T, want []byte) {
 	t.Helper()
-	cache, _ := filepath.Glob(filepath.Dir(it.path) + "/*")
+	if got, err := os.ReadFile(it.path); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("the cache file is not as expected: %v", err)
+	}
+	files, _ := filepath.Glob(filepath.Dir(it.path) + "/*")
 	temp, _ := filepath.Glob(it.tmp + "/*")
-	if want := []string{it.path, it.path + ".sha256"}; !slices.Equal(cache, want) || len(temp) > 0 {
-		t.Errorf("the cache has %v, want %v; TMPDIR has %v, want nothing", cache, want, temp)
+	if len(files) != 1 || len(temp) > 0 {
+		t.Errorf("the cache has %v, want one file; TMPDIR has %v, want nothing", files, temp)
+	}
+}
+
+// wantWarning checks that the log has one warning, which has text in it.
+func (it *initramfsTest) wantWarning(t *testing.T, text string) {
+	t.Helper()
+	_, warning, _ := strings.Cut(it.log.String(), "level=WARN")
+	if !strings.Contains(warning, text) || strings.Contains(warning, "level=WARN") {
+		t.Errorf("want one warning with %q in\n%s", text, it.log.String())
 	}
 }
 
@@ -168,39 +186,45 @@ func (it *initramfsTest) wantFiles(t *testing.T) {
 func TestGenerateCpioCache(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a", observabilityHookSentinel, "usr/bin/b")
 	other := testArchive(t, "o", "usr/bin/a", observabilityHookSentinel, "usr/bin/b")
-	digest := testDigest(good)
+	whole := cached(good)
+	header := whole[:len(whole)-len(good)]
+	badRecord := slices.Clone(whole)
+	copy(badRecord[len(header):], "damaged")
 
 	for _, tt := range []struct {
-		name          string
-		image, digest []byte
-		expired       bool
-		wantBuilds    int32
+		name       string
+		file       []byte // nil: none
+		expired    bool
+		wantBuilds int32
 	}{
-		{name: "whole", image: good, digest: digest},
+		{name: "whole", file: whole},
 		{name: "none", wantBuilds: 1},
-		{name: "too old", image: good, digest: digest, expired: true, wantBuilds: 1},
-		{name: "half", image: good[:len(good)/2], digest: digest, wantBuilds: 1},
-		{name: "last byte missing", image: good[:len(good)-1], digest: digest, wantBuilds: 1},
-		{name: "older version", image: good, wantBuilds: 1},
-		{name: "stopped after the image", image: other, digest: digest, wantBuilds: 1},
-		{name: "stopped after the digest", image: good, digest: testDigest(other), wantBuilds: 1},
-		{name: "empty digest", image: good, digest: []byte{}, wantBuilds: 1},
-		{name: "long digest", image: good, digest: slices.Concat(digest, digest), wantBuilds: 1},
+		{name: "too old", file: whole, expired: true, wantBuilds: 1},
+		{name: "empty", file: []byte{}, wantBuilds: 1},
+		{name: "half of the digest", file: whole[:len(header)/2], wantBuilds: 1},
+		{name: "only the digest", file: header, wantBuilds: 1},
+		{name: "half", file: whole[:len(whole)/2], wantBuilds: 1},
+		{name: "last byte missing", file: whole[:len(whole)-1], wantBuilds: 1},
+		{name: "other archive", file: slices.Concat(header, other), wantBuilds: 1},
+		{name: "no digest", file: good, wantBuilds: 1},
+		{name: "damaged record", file: badRecord, wantBuilds: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			it := newInitramfsTest(t)
-			it.put(t, tt.image, tt.digest)
-			if tt.expired {
-				it.expire(t)
+			if tt.file != nil {
+				it.put(t, tt.file, tt.expired)
 			}
 			for range 2 {
 				it.cfg.ObservabilityHook = false
 				it.run(t, good, good, nothing)
 				it.wantBuilds(t, tt.wantBuilds)
-				it.wantFiles(t)
+				it.wantCache(t, whole)
 				if !it.cfg.ObservabilityHook {
 					t.Error("ObservabilityHook = false, want true")
 				}
+			}
+			if strings.Contains(it.log.String(), "could not inspect") {
+				t.Error("a damaged archive was parsed")
 			}
 		})
 	}
@@ -209,29 +233,23 @@ func TestGenerateCpioCache(t *testing.T) {
 // Opening a FIFO must not wait for a writer.
 func TestGenerateCpioFIFO(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a")
-	for _, suffix := range []string{"", ".sha256"} {
-		t.Run("cpio"+suffix, func(t *testing.T) {
-			it := newInitramfsTest(t)
-			it.put(t, good, testDigest(good))
-			fifo := it.path + suffix
-			if err := errors.Join(os.Remove(fifo), syscall.Mkfifo(fifo, 0o600)); err != nil {
-				t.Fatal(err)
-			}
-			defer time.AfterFunc(time.Minute, func() { panic("the runner waits for a writer") }).Stop()
-			it.run(t, good, good, nothing)
-			it.run(t, good, good, nothing)
-			it.wantBuilds(t, 1)
-			it.wantFiles(t)
-		})
+	it := newInitramfsTest(t)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(it.path), 0o755), syscall.Mkfifo(it.path, 0o600)); err != nil {
+		t.Fatal(err)
 	}
+	defer time.AfterFunc(time.Minute, func() { panic("the runner waits for a writer") }).Stop()
+	it.run(t, good, good, nothing)
+	it.run(t, good, good, nothing)
+	it.wantBuilds(t, 1)
+	it.wantCache(t, cached(good))
 }
 
-// A run that cannot use the cache directory builds in TMPDIR and stores nothing.
+// A run that cannot use the cache builds, logs one warning and changes nothing.
 func TestGenerateCpioNoAccess(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root has access to everything")
 	}
-	good := testArchive(t, "g", "usr/bin/a")
+	good, old := testArchive(t, "g", "usr/bin/a"), testArchive(t, "o", "usr/bin/a")
 	chmod := func(t *testing.T, path string, mode os.FileMode) {
 		t.Helper()
 		if err := os.Chmod(path, mode); err != nil {
@@ -240,84 +258,143 @@ func TestGenerateCpioNoAccess(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(path, 0o755) })
 	}
 
-	for _, tt := range []struct {
-		name  string
-		setup func(t *testing.T, it *initramfsTest)
-	}{
-		{"read-only directory", func(t *testing.T, it *initramfsTest) {
-			it.expire(t)
-			chmod(t, filepath.Dir(it.path), 0o555)
-		}},
-		{"unreadable file", func(t *testing.T, it *initramfsTest) { chmod(t, it.path, 0) }},
-		{"unreadable digest", func(t *testing.T, it *initramfsTest) { chmod(t, it.path+".sha256", 0) }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			it := newInitramfsTest(t)
-			it.put(t, good, testDigest(good))
-			tt.setup(t, it)
-			before, err := os.Stat(it.path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			it.run(t, good, good, nothing)
-			it.run(t, good, good, nothing)
-			it.wantBuilds(t, 2)
-			it.wantFiles(t)
-			if after, err := os.Stat(it.path); err != nil || !os.SameFile(before, after) {
-				t.Errorf("the cached file was replaced: %v", err)
-			}
-		})
-	}
+	t.Run("read-only directory", func(t *testing.T) {
+		it := newInitramfsTest(t)
+		it.put(t, cached(old), true)
+		chmod(t, filepath.Dir(it.path), 0o555)
+		it.run(t, good, good, nothing)
+		it.wantBuilds(t, 1)
+		it.wantWarning(t, "permission denied")
+		it.wantCache(t, cached(old))
+	})
 	t.Run("no directory", func(t *testing.T) {
 		it := newInitramfsTest(t)
 		chmod(t, ".", 0o555)
 		it.cfg.ObservabilityHook = true
 		it.run(t, good, good, nothing)
 		it.wantBuilds(t, 1)
+		it.wantWarning(t, "permission denied")
 		if it.cfg.ObservabilityHook {
 			t.Error("ObservabilityHook = true for an image without the hook")
 		}
 	})
+	t.Run("unreadable file", func(t *testing.T) {
+		it := newInitramfsTest(t)
+		it.put(t, cached(old), true)
+		chmod(t, it.path, 0)
+		it.run(t, good, good, nothing)
+		it.wantBuilds(t, 1)
+		it.wantWarning(t, it.path+": permission denied; delete this file")
+		chmod(t, it.path, 0o644)
+		it.wantCache(t, cached(old))
+	})
+	t.Run("unreadable file that appears during the build", func(t *testing.T) {
+		it := newInitramfsTest(t)
+		it.run(t, good, good, func() error {
+			it.put(t, cached(old), false)
+			chmod(t, it.path, 0)
+			return nil
+		})
+		it.wantBuilds(t, 1)
+		it.wantWarning(t, it.path+": permission denied; delete this file")
+		chmod(t, it.path, 0o644)
+		it.wantCache(t, cached(old))
+	})
+}
+
+// A disk without room for a second file costs the cache, not the run.
+func TestGenerateCpioCacheFull(t *testing.T) {
+	good, old := testArchive(t, "g", "usr/bin/a"), testArchive(t, "o", "usr/bin/a")
+	it := newInitramfsTest(t)
+	it.put(t, cached(old), true)
+	guest, err := generateCpioWith(it.context(t), it.cfg, it.builder(good, nothing), func(w io.Writer, r io.Reader) (int64, error) {
+		n, err := io.CopyN(w, r, int64(len(good)/2))
+		return n, errors.Join(err, syscall.ENOSPC)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGuest(t, it.cfg, guest, good)
+	it.wantBuilds(t, 1)
+	it.wantWarning(t, syscall.ENOSPC.Error())
+	it.wantCache(t, cached(old))
 }
 
 // A build that fails or is canceled leaves the cache as it was and no other files.
 func TestGenerateCpioInterrupted(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a")
 	it := newInitramfsTest(t)
-	it.put(t, good, testDigest(good))
-	it.expire(t)
+	it.put(t, cached(good), true)
 	ctx, cancel := context.WithCancel(t.Context())
 	_, err := generateCpioWith(ctx, it.cfg, it.builder(good, func() error {
 		cancel()
 		return ctx.Err()
-	}))
+	}), io.Copy)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("generateCpioWith() = %v, want %v", err, context.Canceled)
 	}
 	it.wantBuilds(t, 1)
-	it.wantFiles(t)
-	if got, err := os.ReadFile(it.path); err != nil || !bytes.Equal(got, good) {
-		t.Errorf("the cached file changed: %v", err)
+	it.wantCache(t, cached(good))
+}
+
+// An error that has nothing to do with the cache does not cause a build.
+func TestGenerateCpioNoModules(t *testing.T) {
+	good := testArchive(t, "g", "usr/bin/a")
+	it := newInitramfsTest(t)
+	it.put(t, cached(good), false)
+	t.Setenv("QEMU_KERNEL_MODULES", "missing")
+	if _, err := generateCpioWith(it.context(t), it.cfg, it.builder(good, nothing), io.Copy); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("generateCpioWith() = %v, want %v", err, os.ErrNotExist)
+	}
+	it.wantBuilds(t, 0)
+	it.wantCache(t, cached(good))
+}
+
+// The file of an older version stays as it is, and is not used.
+func TestGenerateCpioOlderVersion(t *testing.T) {
+	good, old := testArchive(t, "g", "usr/bin/a"), testArchive(t, "o", "usr/bin/a")
+	it := newInitramfsTest(t)
+	it.put(t, nil, true)
+	legacy := filepath.Join(filepath.Dir(it.path), "melange-guest.initramfs.cpio")
+	if err := os.WriteFile(legacy, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it.run(t, good, good, nothing)
+	it.wantBuilds(t, 1)
+	after, err := os.Stat(legacy)
+	if err != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() || !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("the older file was %v and is %v, %v", before, after, err)
+	}
+	if got, err := os.ReadFile(legacy); err != nil || !bytes.Equal(got, old) {
+		t.Errorf("the content of the older file changed: %v", err)
 	}
 }
 
-// A refresh replaces the name of the cached file, with a private file. It does not
-// write to the old file, which another run may be reading.
+// A refresh does not write to the old file, which another run may be reading. The umask
+// decides who can read the new one.
 func TestGenerateCpioRefresh(t *testing.T) {
-	defer syscall.Umask(syscall.Umask(0))
 	good, old := testArchive(t, "g", "usr/bin/a"), testArchive(t, "o", "usr/bin/a")
-	it := newInitramfsTest(t)
-	it.put(t, old, testDigest(old))
-	if err := os.Link(it.path, "old"); err != nil {
-		t.Fatal(err)
-	}
-	it.expire(t)
-	it.run(t, good, good, nothing)
-	if got, err := os.ReadFile("old"); err != nil || !bytes.Equal(got, old) {
-		t.Errorf("the old file changed: %v", err)
-	}
-	if info, err := os.Stat(it.path); err != nil || info.Mode() != 0o600 {
-		t.Errorf("the cached file is %v, %v, want mode 0600", info, err)
+	for umask, want := range map[int]os.FileMode{0o022: 0o644, 0o077: 0o600} {
+		t.Run(want.String(), func(t *testing.T) {
+			defer syscall.Umask(syscall.Umask(umask))
+			it := newInitramfsTest(t)
+			it.put(t, cached(old), true)
+			if err := os.Link(it.path, "old"); err != nil {
+				t.Fatal(err)
+			}
+			it.run(t, good, good, nothing)
+			it.wantCache(t, cached(good))
+			if got, err := os.ReadFile("old"); err != nil || !bytes.Equal(got, cached(old)) {
+				t.Errorf("the old file changed: %v", err)
+			}
+			if info, err := os.Stat(it.path); err != nil || info.Mode() != want {
+				t.Errorf("the cache file is %v, %v, want mode %v", info, err, want)
+			}
+		})
 	}
 }
 
@@ -327,43 +404,44 @@ func TestGenerateCpioTwoRuns(t *testing.T) {
 	it := newInitramfsTest(t)
 	it.run(t, first, first, func() error {
 		it.run(t, second, second, nothing)
+		it.wantBuilds(t, 2)
 		return nil
 	})
-	it.wantBuilds(t, 2)
 	it.run(t, first, nil, nothing)
 	it.wantBuilds(t, 2)
-	it.wantFiles(t)
+	it.wantCache(t, cached(first))
 }
 
-// Many runs at once: each boots its own archive or a whole one from the cache, and
-// whatever they leave costs at most one more build.
+// Many runs at once: each boots one whole archive, and so does the next run, from the
+// cache.
 func TestGenerateCpioConcurrent(t *testing.T) {
-	good := testArchive(t, "g", "usr/bin/a")
+	archives := make([][]byte, 4)
+	for i := range archives {
+		archives[i] = testArchive(t, fmt.Sprint(i), "usr/bin/a", "usr/bin/b")
+	}
 	for range 20 {
 		it := newInitramfsTest(t)
 		var wg sync.WaitGroup
-		for i := range 4 {
+		for _, archive := range archives {
 			cfg := testConfigWithSSHKeys(t)
 			cfg.Arch = it.cfg.Arch
-			// The archives differ in a file after the common part.
-			archive := slices.Concat(good, testArchive(t, fmt.Sprint(i), "usr/bin/b"))
 			wg.Go(func() {
-				guest, err := generateCpioWith(t.Context(), cfg, it.builder(archive, nothing))
+				guest, err := generateCpioWith(t.Context(), cfg, it.builder(archive, nothing), io.Copy)
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				checkGuest(t, guest, good)
+				checkGuest(t, cfg, guest, archives...)
 			})
 		}
 		wg.Wait()
 		before := it.builds.Load()
-		it.run(t, good, good, nothing)
-		it.run(t, good, good, nothing)
-		if got := it.builds.Load() - before; got > 1 {
-			t.Errorf("%d builds after the concurrent runs, want at most 1", got)
+		guest, err := generateCpioWith(t.Context(), it.cfg, it.builder(nil, nothing), io.Copy)
+		if err != nil {
+			t.Fatal(err)
 		}
-		it.wantFiles(t)
+		checkGuest(t, it.cfg, guest, archives...)
+		it.wantBuilds(t, before)
 	}
 }
 

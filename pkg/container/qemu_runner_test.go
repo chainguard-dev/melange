@@ -15,7 +15,6 @@
 package container
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -1029,7 +1028,7 @@ func TestInjectRuntimeData(t *testing.T) {
 	}
 
 	// Test injecting SSH keys and modules into initramfs.
-	result, err := injectRuntimeData(ctx, cfg, modulesDir, bytes.NewReader(nil)) // an empty base
+	result, err := injectRuntimeData(ctx, cfg, modulesDir, func(*os.File) error { return nil }) // an empty base
 	if err != nil {
 		t.Fatalf("injectRuntimeData failed: %v", err)
 	}

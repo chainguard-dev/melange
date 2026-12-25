@@ -2394,43 +2394,39 @@ func generateCpioWith(ctx context.Context, cfg *Config, build func(context.Conte
 		})
 	}
 
-	// Fall back to the cached initramfs, or build one and cache it. Older
-	// versions use melange-guest*.initramfs.cpio, without a digest, in the same
-	// directory. The name differs so that neither touches the file of the other.
-	// A change of the format needs a new name again.
-	additionalPkgs := getAdditionalPackages(ctx)
-	cachePath := filepath.Join(
-		"kernel",
-		cfg.Arch.ToAPK(),
-		"melange-cpio",
-		fmt.Sprintf("melange-guest%s.initramfs.v2", getPackageCacheSuffix(additionalPkgs)))
+	// Fall back to the cached initramfs, or build one and cache it.
+	microvmCfg := DefaultMicrovmConfig()
+	microvmCfg.AdditionalPackages = getAdditionalPackages(ctx)
+	name := fmt.Sprintf("melange-guest%s.initramfs", getInitramfsCacheSuffix(microvmCfg))
+	buildTo := func(out *os.File) error { return build(ctx, cfg.Arch, microvmCfg, out) }
 
 	return injectRuntimeData(ctx, cfg, modulesDir, func(guest *os.File) error {
-		cacheErr := loadCachedInitramfs(guest, cachePath)
+		dir, err := openInitramfsCache(cfg.Arch.ToAPK())
+		if err != nil {
+			clog.FromContext(ctx).Warnf("qemu: building the base initramfs without a cache: %v", err)
+			if err := buildTo(guest); err != nil {
+				return fmt.Errorf("building base initramfs: %w", err)
+			}
+			return nil
+		}
+		defer dir.Close()
+
+		cacheErr := loadCachedInitramfs(guest, dir, name)
 		if cacheErr == nil {
 			return nil
 		}
-		clog.FromContext(ctx).Infof("qemu: not using cached base initramfs %s: %v", cachePath, cacheErr)
+		path := filepath.Join(dir.Name(), name)
+		clog.FromContext(ctx).Infof("qemu: not using cached base initramfs %s: %v", path, cacheErr)
 
-		// This guest does not depend on what others do to the cached file, and a
-		// failed build leaves that file alone: it is written last, from guest. A
-		// rejected copy must not take up space during the build.
+		// A rejected copy must not take up space during the build.
 		if err := guest.Truncate(0); err != nil {
 			return err
 		}
 		if _, err := guest.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		microvmCfg := DefaultMicrovmConfig()
-		microvmCfg.AdditionalPackages = additionalPkgs
-		size, err := buildInitramfs(ctx, guest, filepath.Dir(cachePath), func(out *os.File) error {
-			return build(ctx, cfg.Arch, microvmCfg, out)
-		})
-		if err != nil {
-			return fmt.Errorf("building base initramfs, as the cached %s was not used (%w): %w", cachePath, cacheErr, err)
-		}
-		if err := storeCachedInitramfs(cachePath, io.NewSectionReader(guest, 0, size)); err != nil {
-			clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs in %s: %v", cachePath, err)
+		if err := buildCachedInitramfs(ctx, guest, dir, name, buildTo); err != nil {
+			return fmt.Errorf("building base initramfs, as the cached %s was not used (%w): %w", path, cacheErr, err)
 		}
 		return nil
 	})
@@ -2450,96 +2446,104 @@ func copyInitramfs(guest *os.File, path string) error {
 	return nil
 }
 
-// buildInitramfs runs build once, puts the archive that it makes in the empty
-// private file guest and returns the size.
-//
-// Until build returns, its scratch files are in the temporary directory, where
-// guest is too. So that these never need space at the same time, build writes to
-// a staging file in dir, which is copied to guest afterwards. If dir cannot hold
-// a staging file, for example because it is read-only, build writes to guest.
-func buildInitramfs(ctx context.Context, guest *os.File, dir string, build func(out *os.File) error) (int64, error) {
-	staging, err := createStagingFile(dir)
-	if err != nil {
-		clog.FromContext(ctx).Infof("qemu: building base initramfs in the temporary directory: %v", err)
-		if err := build(guest); err != nil {
-			return 0, err
-		}
-		return guest.Seek(0, io.SeekEnd)
-	}
-	defer staging.Close()
-
-	if err := build(staging); err != nil {
-		return 0, err
-	}
-	if _, err := staging.Seek(0, io.SeekStart); err != nil {
-		return 0, err
-	}
-	size, err := io.Copy(guest, staging)
-	if err != nil {
-		return 0, fmt.Errorf("failed to copy base initramfs: %w", err)
-	}
-	return size, nil
-}
-
-// createStagingFile returns a new file in dir that has no name any more. So
-// nobody can put another file or a symlink in its place, and its space is freed
-// when it is closed, also if this process is killed.
-func createStagingFile(dir string) (*os.File, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	f, err := os.CreateTemp(dir, "melange-guest.staging-*")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Remove(f.Name()); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
 // geteuid is a variable so that a test can act as another user.
 var geteuid = os.Geteuid
 
-// checkCachedFile returns the details of the open file f if it is a regular file
-// that belongs to this user and that nobody else can write to. Another user who
-// can create, replace or change a cached file can give it a digest that matches,
-// and so choose what this user boots.
-func checkCachedFile(f *os.File) (os.FileInfo, error) {
-	info, err := f.Stat()
+// listDir returns what ls prints for the directory at path: a line about it, then a
+// line for each entry of its access control list. It returns nothing on systems
+// other than macOS, where the mode covers such a list. It is a variable so that a
+// test can replace it.
+var listDir = func(path string) ([]byte, error) {
+	if runtime.GOOS != "darwin" {
+		return nil, nil
+	}
+	return exec.Command("/bin/ls", "-lde", path).Output() // #nosec G204 - fixed command, the path is in the user's cache directory
+}
+
+// openInitramfsCache opens the directory with the cached base initramfs files for
+// arch, below dev.chainguard.melange in the cache directory of the user.
+//
+// That directory is what the runner trusts: whoever can write there chooses what
+// guests boot. So it is used only if it belongs to this user and gives nobody else
+// any access, which also covers all that is in it. If not, it is left as it is.
+// Everything in it is opened relative to the open directory, so it does not matter
+// if its path leads elsewhere later.
+//
+// On macOS, a directory can inherit an access control list that gives other users
+// access whatever its mode is. So it is not used if it has any such list.
+func openInitramfsCache(arch string) (*os.Root, error) {
+	const name = "dev.chainguard.melange"
+
+	base, err := os.UserCacheDir()
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("it is not a regular file")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return nil, err
+	}
+	parent, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	if err := parent.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+
+	path := filepath.Join(base, name)
+	entry, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !entry.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", path)
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	info, err := dir.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(entry, info) {
+		return nil, fmt.Errorf("%s was replaced", path)
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != geteuid() {
-		return nil, errors.New("it does not belong to the current user")
+		return nil, fmt.Errorf("%s does not belong to the current user", path)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return nil, fmt.Errorf("others can write to it, as its mode is %v", info.Mode())
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%s is open to other users, as its mode is %v", path, info.Mode())
 	}
-	return info, nil
+	listing, err := listDir(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading the access control list of %s: %w", path, err)
+	}
+	if _, acl, _ := bytes.Cut(bytes.TrimSpace(listing), []byte("\n")); len(acl) != 0 {
+		return nil, fmt.Errorf("%s has an access control list, which may open it to other users: %s", path, bytes.TrimSpace(acl))
+	}
+
+	sub := filepath.Join("initramfs", arch)
+	if err := dir.MkdirAll(sub, 0o700); err != nil {
+		return nil, err
+	}
+	return dir.OpenRoot(sub)
 }
 
-// loadCachedInitramfs copies the archive in the cached file at path to the
-// private file guest, without the SHA-256 digest that follows it. On error, guest
-// holds nothing usable.
+// loadCachedInitramfs copies the archive in the cached file to the private file
+// guest, without the SHA-256 digest that follows it. On error, guest holds nothing
+// usable.
 //
-// Other processes can write to the cached file at any time, so only the private
-// copy is checked. It matches its digest only if it is a whole archive that
-// storeCachedInitramfs was given: a file that is cut or mixed from two writers
-// does not. The digest does not say who wrote the file, so files that others own
-// or can write to, and symlinks, are refused.
-func loadCachedInitramfs(guest *os.File, path string) error {
-	// Without O_NONBLOCK, opening a FIFO waits for a writer.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 - the runner's own cache file
+// The digest finds a file that is damaged or not whole. A rename does not wait for
+// the data to reach the disk, so a crash of the machine can leave such a file.
+func loadCachedInitramfs(guest *os.File, dir *os.Root, name string) error {
+	f, err := dir.Open(name)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	info, err := checkCachedFile(f)
+	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
@@ -2574,45 +2578,58 @@ func loadCachedInitramfs(guest *os.File, path string) error {
 	return err
 }
 
-// storeCachedInitramfs writes archive and its digest to the cached file at path.
-// Both are in one file, so they always have the same owner and permissions.
+// buildCachedInitramfs runs build once, puts the archive that it makes in the
+// empty private file guest, and caches it in dir under name.
 //
-// It writes in place, so an existing file keeps its owner and permissions. A new
-// file is only for this user, whatever the umask: who can write to it chooses
-// what later guests boot. Everyone who can replace entries of the directory can
-// still remove the file or put another cached file of this user in its place, even
-// if the file is read-only to them: share a cache directory only with users you
-// trust.
-//
-// If the write stops halfway or another process writes at the same time, the
-// digest does not match and the next run builds the archive again. It does not
-// follow a symlink, which could lead to a file that is not a cache, does not write
-// to a file that others own or can write to, and does not wait for the reader of a
-// FIFO.
-func storeCachedInitramfs(path string, archive io.Reader) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600) // #nosec G304 - the runner's own cache file
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := checkCachedFile(f); err != nil {
-		return err
-	}
-	if err := f.Truncate(0); err != nil {
-		return err
+// Until build returns, its scratch files are in the temporary directory, where
+// guest is too. So that these never need space at the same time, build writes to a
+// new file in dir, which is copied to guest afterwards. That file then replaces the
+// cached one by a rename, so a run that reads or writes the cache at the same time
+// never sees or changes a part of it. If dir cannot hold a new file, for example
+// because it is read-only, build writes to guest.
+func buildCachedInitramfs(ctx context.Context, guest *os.File, dir *os.Root, name string, build func(out *os.File) error) error {
+	const prefix = "staging-"
+
+	// A run that was killed leaves its file. Newer ones may be in use. This only
+	// saves space, so errors do not matter.
+	left, _ := fs.Glob(dir.FS(), prefix+"*")
+	for _, old := range left {
+		if info, err := dir.Lstat(old); err == nil && time.Since(info.ModTime()) >= 24*time.Hour {
+			_ = dir.Remove(old)
+		}
 	}
 
+	staging := prefix + rand.Text()
+	f, err := dir.OpenFile(staging, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", err)
+		return build(guest)
+	}
+	defer func() { _ = dir.Remove(staging) }() // fails after the rename
+	defer f.Close()
+
+	if err := build(f); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	hash := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, hash), archive); err != nil {
-		return err
+	if _, err := io.Copy(io.MultiWriter(guest, hash), f); err != nil {
+		return fmt.Errorf("failed to copy base initramfs: %w", err)
 	}
-	if _, err := f.Write(hash.Sum(nil)); err != nil {
-		return err
+
+	_, err = f.Write(hash.Sum(nil))
+	if err == nil {
+		err = f.Close()
 	}
-	return f.Close()
+	if err == nil {
+		err = dir.Rename(staging, name)
+	}
+	if err != nil {
+		clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", err)
+	}
+	return nil
 }
 
 // MicrovmConfig configures how the microvm initramfs is built.
@@ -2880,21 +2897,12 @@ func buildDNSSearchNetdevArgs(domains []string) string {
 	return builder.String()
 }
 
-// getPackageCacheSuffix generates a deterministic cache suffix based on the package list.
-// Uses SHA256 hash (first 12 chars) to avoid collisions and keep filenames reasonable.
-// Returns empty string if packages list is empty.
-func getPackageCacheSuffix(packages []string) string {
-	if len(packages) == 0 {
-		return ""
-	}
-
-	// Join packages with commas to create a stable input string
-	pkgString := strings.Join(packages, ",")
-
-	// Generate SHA256 hash
-	hash := sha256.Sum256([]byte(pkgString))
-
-	// Use first 12 characters of hex encoding (like git short SHA)
+// getInitramfsCacheSuffix returns a part of a file name that depends on all of cfg.
+// All versions of melange that a user runs share one cache, so an image must not
+// be used for another configuration.
+func getInitramfsCacheSuffix(cfg MicrovmConfig) string {
+	// %q quotes each string, so where one ends is not ambiguous.
+	hash := sha256.Sum256(fmt.Appendf(nil, "%q", cfg))
 	return fmt.Sprintf("-%x", hash[:6])
 }
 

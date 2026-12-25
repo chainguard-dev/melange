@@ -77,6 +77,12 @@ func mustRead(t *testing.T, path string) []byte {
 	return data
 }
 
+// writeTo writes data to a file that a build gets.
+func writeTo(out *os.File, data []byte) error {
+	_, err := out.Write(data)
+	return err
+}
+
 // expire makes the file at path too old to be used as a cache.
 func expire(t *testing.T, path string) {
 	t.Helper()
@@ -91,7 +97,7 @@ type initramfsTest struct {
 	cfg    *Config
 	path   string // of the cached file, whose directory exists
 	builds int
-	built  string // the file that the last build wrote to
+	built  string // the name that the file of the last build has or had
 	log    bytes.Buffer
 }
 
@@ -115,13 +121,13 @@ func newInitramfsTest(t *testing.T) *initramfsTest {
 func (it *initramfsTest) run(t *testing.T, archive, want []byte) {
 	t.Helper()
 	ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&it.log, nil)))
-	guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, path string) error {
+	guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, out *os.File) error {
 		it.builds++
-		it.built = path
-		if info, err := os.Stat(path); err != nil || info.Size() != 0 {
+		it.built = out.Name()
+		if info, err := out.Stat(); err != nil || info.Size() != 0 {
 			t.Errorf("the build starts with %v, %v, want an empty file", info, err)
 		}
-		return os.WriteFile(path, archive, 0o644)
+		return writeTo(out, archive)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -308,8 +314,8 @@ func TestGenerateCpioRefreshKeepsFile(t *testing.T) {
 }
 
 // Who can write to the cached file chooses what later guests boot, so the first
-// run gives nobody else access. It changes the umask, which all tests share, so
-// it must not run in parallel with others.
+// run gives nobody else access, and the second run uses the file. The test changes
+// the umask, which all tests share, so it must not run in parallel with others.
 func TestGenerateCpioNewFileMode(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a")
 	it := newInitramfsTest(t)
@@ -321,6 +327,10 @@ func TestGenerateCpioNewFileMode(t *testing.T) {
 	defer syscall.Umask(syscall.Umask(0o002))
 
 	it.run(t, good, good)
+	it.run(t, good, good)
+	if it.builds != 1 {
+		t.Errorf("%d builds, want 1", it.builds)
+	}
 	info, err := os.Lstat(it.path)
 	if err != nil {
 		t.Fatal(err)
@@ -331,8 +341,10 @@ func TestGenerateCpioNewFileMode(t *testing.T) {
 }
 
 // The builder has its scratch files in the temporary directory until it returns.
-// The guest image, which is there too, must not grow before that.
-func TestGenerateCpioBuildSpace(t *testing.T) {
+// The guest image, which is there too, must not grow before that. The file that
+// the build writes to is in the cache directory, but has no name there that others
+// could replace, for example with a symlink.
+func TestGenerateCpioStaging(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a")
 
 	for _, tt := range []struct {
@@ -347,20 +359,28 @@ func TestGenerateCpioBuildSpace(t *testing.T) {
 			if tt.cached != nil {
 				mustWrite(t, it.path, tt.cached)
 			}
+			dir := filepath.Dir(it.path)
+			before, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
 			tmp := t.TempDir()
 			t.Setenv("TMPDIR", tmp)
 
 			ctx := clog.WithLogger(t.Context(), slogtest.TestLogger(t))
-			guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, path string) error {
-				info, err := os.Lstat(path)
+			guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, out *os.File) error {
+				if got := filepath.Dir(out.Name()); got != dir {
+					t.Errorf("the build writes to a file in %s, want %s", got, dir)
+				}
+				if err := writeTo(out, good); err != nil {
+					return err
+				}
+				during, err := os.ReadDir(dir)
 				if err != nil {
 					return err
 				}
-				if info.Mode() != 0o600 {
-					t.Errorf("the build writes to a file with mode %v, want %v", info.Mode(), os.FileMode(0o600))
-				}
-				if err := os.WriteFile(path, good, 0o644); err != nil {
-					return err
+				if len(during) != len(before) {
+					t.Errorf("the cache directory has %v during the build, want %v", during, before)
 				}
 				entries, err := os.ReadDir(tmp)
 				if err != nil {
@@ -387,64 +407,70 @@ func TestGenerateCpioBuildSpace(t *testing.T) {
 	}
 }
 
-// Another file at the name of the staging file is never booted.
-func TestGenerateCpioStagingReplaced(t *testing.T) {
+// A file at the new path is used only if it belongs to this user and nobody else
+// can write to it, even if it is fresh and matches its digest. Another user may
+// have put it there before the first run, or changed it.
+func TestGenerateCpioForeignCache(t *testing.T) {
 	good := testArchive(t, "g", "usr/bin/a")
-	other := testArchive(t, "o", "usr/bin/a")
-	replace := func(path string) error {
-		return errors.Join(os.Remove(path), os.WriteFile(path, other, 0o644))
+	planted := testCached(t, testArchive(t, "o", "usr/bin/a"))
+	withMode := func(mode os.FileMode) func(*testing.T, string) {
+		return func(t *testing.T, path string) {
+			mustWrite(t, path, planted)
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 
-	t.Run("after the build wrote", func(t *testing.T) {
-		it := newInitramfsTest(t)
-		ctx := clog.WithLogger(t.Context(), slogtest.TestLogger(t))
-		guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, path string) error {
-			return errors.Join(os.WriteFile(path, good, 0o644), replace(path))
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer os.Remove(guest)
-		if !bytes.HasPrefix(mustRead(t, guest), good) {
-			t.Error("the guest image does not start with the new archive")
-		}
-	})
-	t.Run("before the build wrote", func(t *testing.T) {
-		it := newInitramfsTest(t)
-		ctx := clog.WithLogger(t.Context(), slogtest.TestLogger(t))
-		_, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, path string) error {
-			return errors.Join(replace(path), os.WriteFile(path, good, 0o644))
-		})
-		if err == nil || !strings.Contains(err.Error(), "is empty after the build") {
-			t.Errorf("generateCpioWith() = %v, want an error for the empty staging file", err)
-		}
-		if _, err := os.Lstat(it.path); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("cached file: %v, want none", err)
-		}
-	})
-}
+	for _, tt := range []struct {
+		name  string
+		plant func(t *testing.T, path string) // puts planted at path
+		want  string                          // in the log
+	}{
+		{name: "file of another user", want: "it does not belong to the current user", plant: func(t *testing.T, path string) {
+			mustWrite(t, path, planted)
+			// Only root can give a file away, so the runner changes its user.
+			uid := os.Geteuid() + 1
+			geteuid = func() int { return uid }
+			t.Cleanup(func() { geteuid = os.Geteuid })
+		}},
+		{name: "group can write", want: "others can write to it", plant: withMode(0o664)},
+		{name: "everyone can write", want: "others can write to it", plant: withMode(0o666)},
+		{name: "symlink", want: "not using cached base initramfs", plant: func(t *testing.T, path string) {
+			file := filepath.Join(t.TempDir(), "elsewhere")
+			mustWrite(t, file, planted)
+			if err := os.Symlink(file, path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			it := newInitramfsTest(t)
+			mustWrite(t, filepath.Join(filepath.Dir(it.path), "melange-guest.initramfs.cpio"), good)
+			tt.plant(t, it.path)
+			before, err := os.Lstat(it.path)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-// A build that was killed leaves its staging file. A later build removes it, but
-// not one that may still be in use.
-func TestGenerateCpioOldStaging(t *testing.T) {
-	good := testArchive(t, "g", "usr/bin/a")
-	it := newInitramfsTest(t)
-	old := filepath.Join(filepath.Dir(it.path), "melange-guest.staging-1")
-	inUse := filepath.Join(filepath.Dir(it.path), "melange-guest.staging-2")
-	mustWrite(t, old, good)
-	expire(t, old)
-	mustWrite(t, inUse, good)
-
-	ctx := clog.WithLogger(t.Context(), slogtest.TestLogger(t))
-	guest, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, path string) error {
-		return os.WriteFile(path, good, 0o644)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(guest)
-	if got, want := it.staging(t), []string{inUse}; !slices.Equal(got, want) {
-		t.Errorf("staging files %v, want %v", got, want)
+			it.run(t, good, good)
+			it.run(t, good, good)
+			if it.builds != 2 {
+				t.Errorf("%d builds, want 2", it.builds)
+			}
+			for _, want := range []string{tt.want, "could not cache base initramfs"} {
+				if !strings.Contains(it.log.String(), want) {
+					t.Errorf("the log does not contain %q:\n%s", want, it.log.String())
+				}
+			}
+			after, err := os.Lstat(it.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(before, after) || after.Mode() != before.Mode() || !bytes.Equal(mustRead(t, it.path), planted) {
+				t.Error("the planted file changed")
+			}
+		})
 	}
 }
 
@@ -654,9 +680,9 @@ func TestGenerateCpioFailedBuild(t *testing.T) {
 			t.Setenv("TMPDIR", tmp)
 
 			ctx := clog.WithLogger(t.Context(), slogtest.TestLogger(t))
-			_, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, path string) error {
+			_, err := generateCpioWith(ctx, it.cfg, func(_ context.Context, _ apko_types.Architecture, _ MicrovmConfig, out *os.File) error {
 				it.builds++
-				return errors.Join(os.WriteFile(path, good[:len(good)/2], 0o644), errBuild)
+				return errors.Join(writeTo(out, good[:len(good)/2]), errBuild)
 			})
 			if it.builds != 1 {
 				t.Errorf("%d builds, want 1", it.builds)
@@ -696,6 +722,36 @@ type failingCloser struct {
 }
 
 func (c *failingCloser) Close() error { return c.err }
+
+// The runner reads the file that it gave to the builder.
+func TestWriteInitramfsKeepOpen(t *testing.T) {
+	ctx := clog.WithLogger(t.Context(), slogtest.TestLogger(t))
+	f, err := createStagingFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := writeInitramfs(ctx, emptyLayer{}, keepOpen{f}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, testArchive(t, "")) {
+		t.Errorf("read %q, want an empty archive", got)
+	}
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := (keepOpen{f}).Close(); err == nil {
+		t.Error("Close() = nil for a file that cannot be synced, want an error")
+	}
+}
 
 // A file system can report a failed write only when the file is closed.
 func TestWriteInitramfsCloseError(t *testing.T) {

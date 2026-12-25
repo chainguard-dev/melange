@@ -15,6 +15,7 @@
 package container
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -23,7 +24,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"testing"
 	"time"
@@ -672,39 +672,95 @@ func TestSlirpDNSAddr(t *testing.T) {
 	}
 }
 
-func TestGetInitramfsCacheSuffix(t *testing.T) {
-	config := func(change func(*MicrovmConfig)) MicrovmConfig {
-		cfg := MicrovmConfig{Package: "init", Repositories: []string{"https://a.example"}}
-		change(&cfg)
-		return cfg
-	}
-	configs := map[string]MicrovmConfig{
-		"base":               config(func(*MicrovmConfig) {}),
-		"other package":      config(func(c *MicrovmConfig) { c.Package = "init2" }),
-		"other repository":   config(func(c *MicrovmConfig) { c.Repositories = []string{"https://b.example"} }),
-		"two repositories":   config(func(c *MicrovmConfig) { c.Repositories = append(c.Repositories, "https://b.example") }),
-		"additional package": config(func(c *MicrovmConfig) { c.AdditionalPackages = []string{"x"} }),
-		"extra key":          config(func(c *MicrovmConfig) { c.ExtraKeys = []string{"x"} }),
-		"two packages":       config(func(c *MicrovmConfig) { c.AdditionalPackages = []string{"x", "y"} }),
-		"other order":        config(func(c *MicrovmConfig) { c.AdditionalPackages = []string{"y", "x"} }),
-		"space in a name":    config(func(c *MicrovmConfig) { c.AdditionalPackages = []string{"x y"} }),
-		"comma in a name":    config(func(c *MicrovmConfig) { c.AdditionalPackages = []string{"x,y"} }),
-		"quotes in a name":   config(func(c *MicrovmConfig) { c.AdditionalPackages = []string{`x" "y`} }),
+func TestGetPackageCacheSuffix(t *testing.T) {
+	tests := []struct {
+		name     string
+		packages []string
+		expected string
+	}{
+		{
+			name:     "empty package list",
+			packages: []string{},
+			expected: "",
+		},
+		{
+			name:     "nil package list",
+			packages: nil,
+			expected: "",
+		},
+		{
+			name:     "single package",
+			packages: []string{"hello-wolfi"},
+			expected: "-f5c4369d6487",
+		},
+		{
+			name:     "multiple packages deterministic",
+			packages: []string{"hello-wolfi", "nginx-stable", "strace"},
+			expected: "-8315f3ef029a",
+		},
+		{
+			name:     "same packages different order produces different hash",
+			packages: []string{"strace", "hello-wolfi", "nginx-stable"},
+			expected: "-5236a484f919",
+		},
 	}
 
-	seen := map[string]string{}
-	for name, cfg := range configs {
-		suffix := getInitramfsCacheSuffix(cfg)
-		if !regexp.MustCompile(`^-[0-9a-f]{12}$`).MatchString(suffix) {
-			t.Errorf("%s: suffix %q, want a dash and 12 hex digits", name, suffix)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := getPackageCacheSuffix(tt.packages)
+
+			if result != tt.expected {
+				t.Errorf("getPackageCacheSuffix(%v) = %q, expected %q", tt.packages, result, tt.expected)
+			}
+
+			// Additional validation: check format
+			if len(tt.packages) > 0 {
+				// Should start with dash and have 12 hex characters
+				if len(result) != 13 { // "-" + 12 hex chars
+					t.Errorf("getPackageCacheSuffix(%v) = %q, expected 13 characters (dash + 12 hex)", tt.packages, result)
+				}
+				if result[0] != '-' {
+					t.Errorf("getPackageCacheSuffix(%v) = %q, expected to start with '-'", tt.packages, result)
+				}
+			}
+		})
+	}
+}
+
+func TestGetPackageCacheSuffix_Deterministic(t *testing.T) {
+	// Test that the same packages always produce the same hash
+	packages := []string{"hello-wolfi", "nginx-stable", "strace"}
+
+	result1 := getPackageCacheSuffix(packages)
+	result2 := getPackageCacheSuffix(packages)
+
+	if result1 != result2 {
+		t.Errorf("getPackageCacheSuffix is not deterministic: first call returned %q, second call returned %q", result1, result2)
+	}
+}
+
+func TestGetPackageCacheSuffix_NoCollisions(t *testing.T) {
+	// Test that different package lists produce different hashes
+	testCases := [][]string{
+		{"package-a", "package-b", "package-c", "package-d", "package-e"},
+		{"package-a", "package-b", "package-c", "package-d", "package-f"},
+		{"hello-wolfi"},
+		{"hello-wolfi", "nginx-stable"},
+		{"nginx-stable", "hello-wolfi"}, // Order matters
+	}
+
+	hashes := make(map[string][]string)
+	for _, packages := range testCases {
+		hash := getPackageCacheSuffix(packages)
+		hashes[hash] = packages
+	}
+
+	// Should have unique hashes for each unique package list
+	if len(hashes) != len(testCases) {
+		t.Errorf("getPackageCacheSuffix produced collisions: %d unique hashes for %d test cases", len(hashes), len(testCases))
+		for hash, packages := range hashes {
+			t.Logf("Hash %q: %v", hash, packages)
 		}
-		if again := getInitramfsCacheSuffix(cfg); again != suffix {
-			t.Errorf("%s: suffix %q, then %q", name, suffix, again)
-		}
-		if other, ok := seen[suffix]; ok {
-			t.Errorf("%s and %s have the same suffix %q", name, other, suffix)
-		}
-		seen[suffix] = name
 	}
 }
 
@@ -972,16 +1028,8 @@ func TestInjectRuntimeData(t *testing.T) {
 		t.Fatalf("failed to write test module: %v", err)
 	}
 
-	// Create a minimal CPIO file to use as base
-	baseCpio := filepath.Join(tmpDir, "base.cpio")
-	if err := os.WriteFile(baseCpio, []byte{}, 0o644); err != nil {
-		t.Fatalf("failed to create base cpio: %v", err)
-	}
-
 	// Test injecting SSH keys and modules into initramfs.
-	result, err := injectRuntimeData(ctx, cfg, modulesDir, func(guest *os.File) error {
-		return copyInitramfs(guest, baseCpio)
-	})
+	result, err := injectRuntimeData(ctx, cfg, modulesDir, bytes.NewReader(nil)) // an empty base
 	if err != nil {
 		t.Fatalf("injectRuntimeData failed: %v", err)
 	}

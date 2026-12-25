@@ -2363,357 +2363,160 @@ func secureDelete(ctx context.Context, path string) {
 }
 
 func generateCpio(ctx context.Context, cfg *Config) (string, error) {
-	return generateCpioWith(ctx, cfg, generateBaseInitramfs)
+	return generateCpioWith(ctx, cfg, func(ctx context.Context, arch apko_types.Architecture, microvmCfg MicrovmConfig, out *os.File) error {
+		return generateBaseInitramfs(ctx, arch, microvmCfg, func(layer v1.Layer) error {
+			return apko_cpio.FromLayer(layer, out)
+		})
+	})
 }
 
-// writeArchive writes an archive to w and closes w. It can be called again, to
-// write the same archive to another w.
-type writeArchive = func(w io.WriteCloser) error
-
-// buildInitramfs builds a base initramfs. It calls save once, when the archive can
-// be written, and returns what save returns.
-type buildInitramfs = func(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, save func(writeArchive) error) error
-
-// archiveFile writes an archive to f. Close reports failed writes but leaves f
-// open, so that its owner can still read it.
-type archiveFile struct {
-	f   *os.File
-	err error // of f, as opposed to one from making the archive
-}
-
-func (a *archiveFile) Write(p []byte) (int, error) {
-	n, err := a.f.Write(p)
-	a.err = errors.Join(a.err, err)
-	return n, err
-}
-
-func (a *archiveFile) Close() error {
-	err := a.f.Sync()
-	a.err = errors.Join(a.err, err)
-	return err
-}
-
-// generateCpioWith is generateCpio with the function that builds a base
-// initramfs as a parameter, because a real build needs the network.
-func generateCpioWith(ctx context.Context, cfg *Config, build buildInitramfs) (string, error) {
+// generateCpioWith is generateCpio with the function that writes a new base
+// initramfs to a file as a parameter, because a real build needs the network.
+func generateCpioWith(ctx context.Context, cfg *Config, build func(context.Context, apko_types.Architecture, MicrovmConfig, *os.File) error) (string, error) {
 	modulesDir := os.Getenv("QEMU_KERNEL_MODULES")
 
 	// Check for prebuilt initramfs via environment variable
 	if prebuiltPath := os.Getenv("QEMU_BASE_INITRAMFS"); prebuiltPath != "" {
-		// Validate file exists and is readable
-		if _, err := os.Stat(prebuiltPath); err != nil { // #nosec G304,G703 - prebuilt initramfs path is intentionally user-configurable via env var
+		prebuilt, err := os.Open(prebuiltPath) // #nosec G304,G703 - prebuilt initramfs path is intentionally user-configurable via env var
+		if err != nil {
 			return "", fmt.Errorf("QEMU_BASE_INITRAMFS file not accessible: %w", err)
 		}
+		defer prebuilt.Close()
 		clog.FromContext(ctx).Infof("qemu: using prebuilt base initramfs from QEMU_BASE_INITRAMFS: %s", prebuiltPath)
-		return injectRuntimeData(ctx, cfg, modulesDir, func(guest *os.File) error {
-			return copyInitramfs(guest, prebuiltPath)
-		})
+		return injectRuntimeData(ctx, cfg, modulesDir, prebuilt)
 	}
 
-	// Fall back to the cached initramfs, or build one and cache it.
+	/*
+	 * we only build once, useful for local development, we
+	 * cache it.
+	 * if present, we use it, else we build it.
+	 */
 	microvmCfg := DefaultMicrovmConfig()
 	microvmCfg.AdditionalPackages = getAdditionalPackages(ctx)
-	name := fmt.Sprintf("melange-guest%s.initramfs", getInitramfsCacheSuffix(microvmCfg))
-	buildTo := func(save func(writeArchive) error) error { return build(ctx, cfg.Arch, microvmCfg, save) }
+	path := filepath.Join("kernel", cfg.Arch.ToAPK(), "melange-cpio",
+		fmt.Sprintf("melange-guest%s.initramfs.cpio", getPackageCacheSuffix(microvmCfg.AdditionalPackages)))
 
-	return injectRuntimeData(ctx, cfg, modulesDir, func(guest *os.File) error {
-		dir, err := openInitramfsCache(cfg.Arch.ToAPK())
-		if err != nil {
-			clog.FromContext(ctx).Warnf("qemu: building the base initramfs without a cache: %v", err)
-			if err := buildTo(func(write writeArchive) error { return write(&archiveFile{f: guest}) }); err != nil {
-				return fmt.Errorf("building base initramfs: %w", err)
-			}
-			return nil
-		}
-		defer dir.Close()
+	// inject makes the guest image and returns the SHA-256 of the base in it.
+	inject := func(base io.Reader) (string, string, error) {
+		hash := sha256.New()
+		initramfs, err := injectRuntimeData(ctx, cfg, modulesDir, io.TeeReader(base, hash))
+		return initramfs, fmt.Sprintf("%x", hash.Sum(nil)), err
+	}
 
-		cacheErr := loadCachedInitramfs(guest, dir, name)
-		if cacheErr == nil {
-			return nil
+	cached, want, err := openCachedInitramfs(path)
+	if err == nil {
+		defer cached.Close()
+		initramfs, digest, injectErr := inject(cached)
+		if injectErr == nil && digest == want {
+			return initramfs, nil
 		}
-		path := filepath.Join(dir.Name(), name)
-		clog.FromContext(ctx).Infof("qemu: not using cached base initramfs %s: %v", path, cacheErr)
+		if err = injectErr; err == nil {
+			secureDelete(ctx, initramfs)
+			err = errors.New("its content does not match its digest")
+		}
+	}
+	clog.FromContext(ctx).Infof("qemu: not using cached base initramfs %s: %v", path, err)
 
-		// A rejected copy must not take up space during the build.
-		if err := guest.Truncate(0); err != nil {
-			return err
+	// Build into a new file, so that nobody sees a part of the archive at path.
+	// Do not replace a file that belongs to another user.
+	var base *os.File
+	storeErr := err
+	if !errors.Is(err, fs.ErrPermission) {
+		base, storeErr = createInitramfsTemp(path)
+	}
+	if storeErr != nil {
+		if base, err = os.CreateTemp("", "melange-base-*.cpio"); err != nil {
+			return "", fmt.Errorf("failed to create temp base initramfs file: %w", err)
 		}
-		if _, err := guest.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		if err := buildCachedInitramfs(ctx, guest, dir, name, buildTo); err != nil {
-			return fmt.Errorf("building base initramfs, as the cached %s was not used (%w): %w", path, cacheErr, err)
-		}
-		return nil
-	})
+	}
+	defer os.Remove(base.Name()) // fails after a rename
+	defer base.Close()
+	if err := build(ctx, cfg.Arch, microvmCfg, base); err != nil {
+		return "", fmt.Errorf("building base initramfs: %w", err)
+	}
+	if _, err := base.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	initramfs, digest, err := inject(base)
+	if err != nil {
+		return "", err
+	}
+	if storeErr == nil {
+		storeErr = storeInitramfs(base, path, digest)
+	}
+	if storeErr != nil {
+		clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", storeErr)
+	}
+	return initramfs, nil
 }
 
-// copyInitramfs copies the file at path to the private file guest.
-func copyInitramfs(guest *os.File, path string) error {
-	f, err := os.Open(path) // #nosec G304,G703 - prebuilt initramfs path is intentionally user-configurable via env var
+// openCachedInitramfs opens the base initramfs at path, if it is less than 24
+// hours old, and returns the SHA-256 that is stored next to it. The digest finds a
+// file that is damaged, not whole, or from an older version. It does not show who
+// wrote it: whoever can write to the directory chooses what guests boot.
+func openCachedInitramfs(path string) (*os.File, string, error) {
+	d, _, err := openRegular(path + ".sha256")
 	if err != nil {
-		return fmt.Errorf("failed to open base initramfs: %w", err)
+		return nil, "", err
 	}
-	defer f.Close()
-
-	if _, err := io.Copy(guest, f); err != nil {
-		return fmt.Errorf("failed to copy base initramfs: %w", err)
-	}
-	return nil
-}
-
-// geteuid is a variable so that a test can act as another user.
-var geteuid = os.Geteuid
-
-// Bits of the common attributes in <sys/attr.h> of macOS.
-const (
-	attrReturned = 0x80000000 // ATTR_CMN_RETURNED_ATTRS
-	attrUUID     = 0x00800000 // ATTR_CMN_UUID
-	attrACL      = 0x00400000 // ATTR_CMN_EXTENDED_SECURITY
-)
-
-// aclAttributes is a variable so that a test can replace it.
-var aclAttributes = fgetACLAttributes
-
-// checkNoACL returns an error unless it is certain that the open file f has no
-// access control list that its mode does not show. Only macOS has these.
-//
-// There, the kernel says which of the attributes that it was asked for it has
-// returned. It returns the list only if there is one, and an error if it could not
-// read it. A volume without support for lists returns neither the list nor the
-// UUID of the owner, while one with support always returns the UUID.
-func checkNoACL(f *os.File) error {
-	attrs, err := aclAttributes(f)
+	defer d.Close()
+	digest, err := io.ReadAll(io.LimitReader(d, 2*sha256.Size+1))
 	if err != nil {
-		return fmt.Errorf("reading its access control list: %w", err)
+		return nil, "", err
 	}
-	if attrs == nil {
-		return nil // not macOS
-	}
-	// The length of the result is followed by the bits of the common attributes.
-	if len(attrs) < 8 {
-		return errors.New("its access control list is unknown")
-	}
-	switch returned := binary.NativeEndian.Uint32(attrs[4:]); {
-	case returned&attrACL != 0:
-		return errors.New("it has an access control list, which may open it to other users")
-	case returned != attrReturned|attrUUID:
-		return errors.New("its access control list is unknown")
-	}
-	return nil
-}
-
-// checkPrivate returns an error unless dir belongs to this user and gives nobody
-// else any access. It looks at the open directory only, never at its path.
-func checkPrivate(dir *os.Root) error {
-	f, err := dir.Open(".")
+	f, info, err := openRegular(path)
 	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != geteuid() {
-		return errors.New("it does not belong to the current user")
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("it is open to other users, as its mode is %v", info.Mode())
-	}
-	return checkNoACL(f)
-}
-
-// openInitramfsCache opens the directory with the cached base initramfs files for
-// arch, below dev.chainguard.melange in the cache directory of the user.
-//
-// That directory is what the runner trusts: whoever can write there chooses what
-// guests boot. So it is used only if it belongs to this user and gives nobody else
-// any access, which also covers all that is in it. If not, it is left as it is.
-// Everything in it is opened relative to the open directory, so it does not matter
-// if its path leads elsewhere later.
-//
-// On macOS, a directory can inherit an access control list that gives other users
-// access whatever its mode is. So it is not used if it has any such list.
-func openInitramfsCache(arch string) (*os.Root, error) {
-	const name = "dev.chainguard.melange"
-
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		return nil, err
-	}
-	parent, err := os.OpenRoot(base)
-	if err != nil {
-		return nil, err
-	}
-	defer parent.Close()
-	if err := parent.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, err
-	}
-
-	path := filepath.Join(base, name)
-	entry, err := parent.Lstat(name)
-	if err != nil {
-		return nil, err
-	}
-	if !entry.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory", path)
-	}
-	dir, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	info, err := dir.Stat(".")
-	if err != nil {
-		return nil, err
-	}
-	if !os.SameFile(entry, info) {
-		return nil, fmt.Errorf("%s was replaced", path)
-	}
-	if err := checkPrivate(dir); err != nil {
-		return nil, fmt.Errorf("%s is not private: %w", path, err)
-	}
-
-	// A file can only inherit access from the directory that it is created in, so
-	// that one must be private too.
-	sub := filepath.Join("initramfs", arch)
-	if err := dir.MkdirAll(sub, 0o700); err != nil {
-		return nil, err
-	}
-	files, err := dir.OpenRoot(sub)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkPrivate(files); err != nil {
-		files.Close()
-		return nil, fmt.Errorf("%s is not private: %w", files.Name(), err)
-	}
-	return files, nil
-}
-
-// loadCachedInitramfs copies the archive in the cached file to the private file
-// guest, without the SHA-256 digest that follows it. On error, guest holds nothing
-// usable.
-//
-// The digest finds a file that is damaged or not whole. A rename does not wait for
-// the data to reach the disk, so a crash of the machine can leave such a file.
-func loadCachedInitramfs(guest *os.File, dir *os.Root, name string) error {
-	// To open a FIFO without O_NONBLOCK would wait for a writer.
-	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("it is not a regular file")
+		return nil, "", err
 	}
 	if time.Since(info.ModTime()) >= 24*time.Hour {
-		return errors.New("it is more than 24 hours old")
+		f.Close()
+		return nil, "", errors.New("it is more than 24 hours old")
 	}
-
-	size, err := io.Copy(guest, f)
-	if err != nil {
-		return err
-	}
-	size -= sha256.Size
-	if size < 0 {
-		return errors.New("it is too short")
-	}
-	digest := make([]byte, sha256.Size)
-	if _, err := guest.ReadAt(digest, size); err != nil {
-		return err
-	}
-	hash := sha256.New()
-	if _, err := io.Copy(hash, io.NewSectionReader(guest, 0, size)); err != nil {
-		return err
-	}
-	if !bytes.Equal(digest, hash.Sum(nil)) {
-		return errors.New("its content does not match its digest")
-	}
-
-	if err := guest.Truncate(size); err != nil {
-		return err
-	}
-	_, err = guest.Seek(size, io.SeekStart)
-	return err
+	return f, string(digest), nil
 }
 
-// buildCachedInitramfs runs build once, puts the archive that it makes in the
-// empty private file guest, and caches it in dir under name.
-//
-// Until build returns, its scratch files are in the temporary directory, where
-// guest is too. So that these never need space at the same time, build writes to a
-// new file in dir, which is copied to guest afterwards. That file then replaces the
-// cached one by a rename, so a run that reads or writes the cache at the same time
-// never sees or changes a part of it. If dir cannot hold the new
-// file, for example because it is read-only or its disk is full, the archive is
-// written to guest instead, without a second build.
-func buildCachedInitramfs(ctx context.Context, guest *os.File, dir *os.Root, name string, build func(save func(writeArchive) error) error) error {
-	const prefix = "staging-"
-
-	// A run that was killed leaves its file. Newer ones may be in use. This only
-	// saves space, so errors do not matter.
-	left, _ := fs.Glob(dir.FS(), prefix+"*")
-	for _, old := range left {
-		if info, err := dir.Lstat(old); err == nil && time.Since(info.ModTime()) >= 24*time.Hour {
-			_ = dir.Remove(old)
-		}
-	}
-
-	toGuest := func(write writeArchive) error { return write(&archiveFile{f: guest}) }
-	staging := prefix + rand.Text()
-	f, err := dir.OpenFile(staging, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+// openRegular opens a regular file. It does not wait for a writer if path is a FIFO.
+func openRegular(path string) (*os.File, fs.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 - path is internally computed
 	if err != nil {
-		clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", err)
-		return build(toGuest)
+		return nil, nil, err
 	}
-	defer func() { _ = dir.Remove(staging) }() // fails after the rename
-	defer f.Close()
-
-	staged := true
-	err = build(func(write writeArchive) error {
-		out := &archiveFile{f: f}
-		err := write(out)
-		if out.err == nil {
-			return err
-		}
-		// Such as a full disk. The new file must not take up space any longer.
-		clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", out.err)
-		staged = false
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", path)
+	}
+	if err != nil {
 		f.Close()
-		_ = dir.Remove(staging)
-		return toGuest(write)
-	})
-	if err != nil || !staged {
-		return err
+		return nil, nil, err
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	hash := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(guest, hash), f); err != nil {
-		return fmt.Errorf("failed to copy base initramfs: %w", err)
-	}
+	return f, info, nil
+}
 
-	_, err = f.Write(hash.Sum(nil))
-	if err == nil {
-		err = f.Close()
+// createInitramfsTemp creates a file next to path that only this user can access.
+func createInitramfsTemp(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
 	}
-	if err == nil {
-		err = dir.Rename(staging, name)
-	}
+	return os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+}
+
+// storeInitramfs moves the complete base initramfs f to path and stores its digest.
+// If it stops between the two renames, or two runs store at once, the files may not
+// match. The next run then builds again.
+func storeInitramfs(f *os.File, path, digest string) error {
+	d, err := createInitramfsTemp(path)
 	if err != nil {
-		clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", err)
+		return err
 	}
-	return nil
+	defer os.Remove(d.Name()) // fails after the rename
+	_, err = d.WriteString(digest)
+	if err := errors.Join(err, d.Close(), f.Sync()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return os.Rename(d.Name(), path+".sha256")
 }
 
 // MicrovmConfig configures how the microvm initramfs is built.
@@ -2741,19 +2544,18 @@ func DefaultMicrovmConfig() MicrovmConfig {
 // The generated initramfs does NOT contain SSH host keys or kernel modules,
 // those are injected at runtime by the QEMU runner.
 func GenerateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, outputPath string) error {
-	return generateBaseInitramfs(ctx, arch, cfg, func(write writeArchive) error {
-		f, err := os.Create(outputPath) // #nosec G304 - Creating initramfs in build output
+	return generateBaseInitramfs(ctx, arch, cfg, func(layer v1.Layer) error {
+		guestInitramfs, err := os.Create(outputPath) // #nosec G304 - Creating initramfs in build output
 		if err != nil {
 			clog.FromContext(ctx).Errorf("failed to create cpio initramfs: %v", err)
 			return err
 		}
-		return write(f)
+		return writeInitramfs(ctx, layer, guestInitramfs)
 	})
 }
 
-// generateBaseInitramfs builds a base initramfs and calls save to write it, before
-// it removes its scratch files.
-func generateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, save func(writeArchive) error) error {
+// generateBaseInitramfs builds the layer of a base initramfs and calls write with it.
+func generateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cfg MicrovmConfig, write func(v1.Layer) error) error {
 	clog.FromContext(ctx).Info("qemu: generating base initramfs")
 
 	// Start with base packages and add any additional packages from configuration
@@ -2796,18 +2598,14 @@ func generateBaseInitramfs(ctx context.Context, arch apko_types.Architecture, cf
 
 	clog.FromContext(ctx).Debugf("using %s for image layer", layerTarGZ)
 
-	return save(func(w io.WriteCloser) error { return writeInitramfs(ctx, layer, w) })
+	return write(layer)
 }
 
 // writeInitramfs converts layer to a CPIO archive, writes it to w and closes w.
 func writeInitramfs(ctx context.Context, layer v1.Layer, w io.WriteCloser) error {
-	if err := apko_cpio.FromLayer(layer, w); err != nil {
-		w.Close()
-		clog.FromContext(ctx).Errorf("failed to convert cpio initramfs: %v", err)
+	if err := errors.Join(apko_cpio.FromLayer(layer, w), w.Close()); err != nil {
+		clog.FromContext(ctx).Errorf("failed to write cpio initramfs: %v", err)
 		return err
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("closing initramfs: %w", err)
 	}
 	return nil
 }
@@ -2981,12 +2779,21 @@ func buildDNSSearchNetdevArgs(domains []string) string {
 	return builder.String()
 }
 
-// getInitramfsCacheSuffix returns a part of a file name that depends on all of cfg.
-// All versions of melange that a user runs share one cache, so an image must not
-// be used for another configuration.
-func getInitramfsCacheSuffix(cfg MicrovmConfig) string {
-	// %q quotes each string, so where one ends is not ambiguous.
-	hash := sha256.Sum256(fmt.Appendf(nil, "%q", cfg))
+// getPackageCacheSuffix generates a deterministic cache suffix based on the package list.
+// Uses SHA256 hash (first 12 chars) to avoid collisions and keep filenames reasonable.
+// Returns empty string if packages list is empty.
+func getPackageCacheSuffix(packages []string) string {
+	if len(packages) == 0 {
+		return ""
+	}
+
+	// Join packages with commas to create a stable input string
+	pkgString := strings.Join(packages, ",")
+
+	// Generate SHA256 hash
+	hash := sha256.Sum256([]byte(pkgString))
+
+	// Use first 12 characters of hex encoding (like git short SHA)
 	return fmt.Sprintf("-%x", hash[:6])
 }
 
@@ -2994,10 +2801,7 @@ func getInitramfsCacheSuffix(cfg MicrovmConfig) string {
 // This allows us to use cached base initramfs while injecting fresh keys and latest modules
 // each time.
 // The file exists only briefly until QEMU reads it into memory, at which point it should be deleted.
-//
-// writeBase writes the base initramfs to the new file and leaves the file offset
-// at its end. cfg.ObservabilityHook is set from what it wrote.
-func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir string, writeBase func(guest *os.File) error) (string, error) {
+func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir string, base io.Reader) (string, error) {
 	if cfg.VMHostKeySigner == nil || cfg.VMHostKeyPrivateKeyBytes == nil {
 		return "", fmt.Errorf("VM host key not generated")
 	}
@@ -3018,10 +2822,11 @@ func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir string, writ
 		}
 	}()
 
-	if err := writeBase(combinedInitramfs); err != nil {
-		return "", err
+	if _, err := io.Copy(combinedInitramfs, base); err != nil {
+		return "", fmt.Errorf("failed to copy base initramfs: %w", err)
 	}
 
+	// Look for the hook in the image that the guest boots.
 	cfg.ObservabilityHook, err = cpioContainsPath(initramfsPath, observabilityHookSentinel)
 	if err != nil {
 		clog.FromContext(ctx).Debugf("qemu: could not inspect initramfs for observability hook: %v", err)

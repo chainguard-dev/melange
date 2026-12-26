@@ -594,7 +594,7 @@ pipeline:
           # source it claims to be, so a checkout that cannot be stashed
           # fails the build rather than leaving the companion short.
           if ! archive_tree "$dest" "$name-$head/" "$stash/$key.tar.gz" "$sparse_paths"; then
-              rm -f "$stash/$key.tar.gz"
+              rm -f "$stash/$key.tar.gz" "$stash/$key.credentials"
               fail "archiving the checkout for the -source package failed"
           fi
           # url, head, head's commit time, and the branch HEAD is on (empty

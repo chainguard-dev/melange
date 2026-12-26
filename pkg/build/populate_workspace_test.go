@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"chainguard.dev/melange/pkg/config"
@@ -81,5 +82,18 @@ func TestPopulateWorkspaceSkipsQEMUCache(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(b.WorkspaceDir, path)); (err == nil) != want {
 			t.Errorf("%s in the workspace: %v, want %v", path, err == nil, want)
 		}
+	}
+
+	// The source package companion lists what the build saw: the same files.
+	files, _, err := b.collectSourceDir(t.Context())
+	if err != nil {
+		t.Fatalf("collectSourceDir() = %v", err)
+	}
+	listed := make([]string, 0, len(files))
+	for _, f := range files {
+		listed = append(listed, f.path)
+	}
+	if want := []string{"kernel/x86_64/notes", "main.c"}; !slices.Equal(listed, want) {
+		t.Errorf("collectSourceDir() lists %v, want %v", listed, want)
 	}
 }

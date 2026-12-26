@@ -563,6 +563,14 @@ func (b Build) getBuildConfigPURL() (*purl.PackageURL, error) {
 	return u, nil
 }
 
+// isQEMUCache reports whether the entry at path in the source directory is the QEMU
+// runner's cache directory. Other runs in the working directory write to it while a walk
+// reads, and the build has no use for it, so populateWorkspace and collectSourceDir skip
+// it before reading its entries.
+func (b *Build) isQEMUCache(path string, d fs.DirEntry) bool {
+	return d.IsDir() && container.IsQEMUCacheDir(filepath.Join(b.SourceDir, path))
+}
+
 func (b *Build) populateWorkspace(ctx context.Context, src fs.FS) error {
 	log := clog.FromContext(ctx)
 	_, span := otel.Tracer("melange").Start(ctx, "populateWorkspace")
@@ -582,9 +590,7 @@ func (b *Build) populateWorkspace(ctx context.Context, src fs.FS) error {
 			return err
 		}
 
-		// Other runs in the working directory write to the QEMU runner's cache while this
-		// walk reads, and the build has no use for it. Skip it before reading its entries.
-		if d.IsDir() && container.IsQEMUCacheDir(filepath.Join(b.SourceDir, path)) {
+		if b.isQEMUCache(path, d) {
 			log.Debugf("  skipping the QEMU runner's cache %s", path)
 			return fs.SkipDir
 		}

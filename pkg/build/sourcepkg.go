@@ -250,6 +250,9 @@ func (b *Build) collectSourceDir(ctx context.Context) ([]sourceDirFile, int64, e
 			}
 			return nil // a gitfile
 		}
+		if b.isQEMUCache(p, d) { // populateWorkspace skips it too
+			return fs.SkipDir
+		}
 		fi, err := d.Info()
 		if err != nil {
 			return err

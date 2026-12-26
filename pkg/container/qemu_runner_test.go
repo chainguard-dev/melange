@@ -1027,14 +1027,8 @@ func TestInjectRuntimeData(t *testing.T) {
 		t.Fatalf("failed to write test module: %v", err)
 	}
 
-	// Create a minimal CPIO file to use as base
-	baseCpio := filepath.Join(tmpDir, "base.cpio")
-	if err := os.WriteFile(baseCpio, []byte{}, 0o644); err != nil {
-		t.Fatalf("failed to create base cpio: %v", err)
-	}
-
 	// Test injecting SSH keys and modules into initramfs.
-	result, err := injectRuntimeData(ctx, cfg, modulesDir, baseCpio)
+	result, err := injectRuntimeData(ctx, cfg, modulesDir, func(*os.File) error { return nil }) // an empty base
 	if err != nil {
 		t.Fatalf("injectRuntimeData failed: %v", err)
 	}

@@ -395,8 +395,9 @@ pipeline:
       # client certificate is recorded when configured, even if never
       # requested: a deliberate fail-closed exception to "used, not
       # configured", since nothing in the trace shows its use. A transport
-      # other than http(s), git://, file:// or a local path (ftp, which can
-      # read a netrc; a remote helper; s3:// and the like), the
+      # other than http(s) or git:// (file:// or a local path, which send no
+      # HTTP request so the trace cannot show how they were populated; ftp,
+      # which can read a netrc; a remote helper; s3:// and the like), the
       # submodules' included, is recorded as "unverified -", as is a
       # worktree git-lfs may have filled (lfs_in_checkout): git-lfs
       # downloads outside git's curl, unseen by the trace. A trace that is
@@ -455,10 +456,13 @@ pipeline:
       # Whether git-lfs, which downloads with an http client of its own
       # that the trace does not see, can have fetched content into the
       # worktree $1: its filter is configured and applies to a path there.
-      # Wolfi's git-lfs package sets filter.lfs.* in /etc/gitconfig, so with
-      # it installed a public checkout that has lfs-tracked paths records
-      # "unverified -" too, and its companion is refused for public serving.
-      # That fails closed.
+      # Wolfi's git-lfs package sets filter.lfs.* from a post-install
+      # scriptlet that apko stores without running, so in a melange build
+      # guest the filter is configured only by the git-lfs-config subpackage
+      # or by running `git lfs install` in an earlier step. When configured,
+      # a public checkout that has lfs-tracked paths records "unverified -"
+      # too, and its companion is refused for public serving. That fails
+      # closed.
       lfs_in_checkout() {
           [ -n "$(git -C "$1" config --get filter.lfs.process 2>/dev/null)$(git -C "$1" config --get filter.lfs.smudge 2>/dev/null)" ] ||
               return 1
@@ -485,13 +489,17 @@ pipeline:
           case "$url" in
               ssh://*|git+ssh://*|ssh+git://*) echo "ssh $host" ;;
               # the transports these checks and the trace cover
-              http://*|https://*|git://*|file://*|/*|./*|../*) ;;
-              # any other is not seen: ftp(s), which reads a netrc, and a
-              # remote helper (<transport>::<address>, or s3:// and the like)
+              http://*|https://*|git://*) ;;
+              # any other is not seen: file:// (sends no HTTP request), ftp(s)
+              # (which reads a netrc), and a remote helper (<transport>::<address>,
+              # or s3:// and the like)
               *://*|*::*) echo "unverified -" ;;
               # scp-like [user@]host:path, as git reads it: no slash before
               # the first colon; a relative local path otherwise
-              *:*) case "${url%%:*}" in */*) ;; *) echo "ssh $host" ;; esac ;;
+              *:*) case "${url%%:*}" in */*) echo "unverified -" ;; *) echo "ssh $host" ;; esac ;;
+              # local paths (absolute or relative) send no HTTP request, so
+              # the trace cannot show how they were populated
+              *) echo "unverified -" ;;
           esac
           if printf '%s\n' "$url" | grep -q '^[^:/?#]*://[^/?#]*@'; then
               echo "userinfo $host"
@@ -586,7 +594,7 @@ pipeline:
           # source it claims to be, so a checkout that cannot be stashed
           # fails the build rather than leaving the companion short.
           if ! archive_tree "$dest" "$name-$head/" "$stash/$key.tar.gz" "$sparse_paths"; then
-              rm -f "$stash/$key.tar.gz"
+              rm -f "$stash/$key.tar.gz" "$stash/$key.credentials"
               fail "archiving the checkout for the -source package failed"
           fi
           # url, head, head's commit time, and the branch HEAD is on (empty

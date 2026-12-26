@@ -192,7 +192,7 @@ func TestGitCheckoutRecordsCredentials(t *testing.T) {
 		gitconfig string
 		want      []string // the record's lines; none means no record
 	}{
-		{name: "a local path", repo: repo},
+		{name: "a local path", repo: repo, want: []string{"unverified -"}},
 		{name: "public over http", repo: public.String()},
 		{
 			name: "a helper the public clone never needed", repo: public.String(), gitconfig: helper,
@@ -258,10 +258,11 @@ func TestGitCheckoutRestoreKeepsTheRecord(t *testing.T) {
 		},
 		{name: "an ssh URL", repo: "git@example.invalid:o/r.git", want: []string{"ssh example.invalid"}},
 		{name: "an ssh:// URL", repo: "ssh://git@example.invalid/o/r.git", want: []string{"ssh example.invalid", "userinfo example.invalid"}},
-		// only http(s), git://, file:// and local paths are covered
+		// only http(s) and git:// are covered
 		{name: "a git:// URL", repo: "git://example.invalid/o/r.git"},
-		{name: "a file:// URL", repo: "file:///srv/git/r.git"},
-		{name: "a relative path", repo: "r.git"},
+		{name: "a file:// URL", repo: "file:///srv/git/r.git", want: []string{"unverified -"}},
+		{name: "a relative path", repo: "r.git", want: []string{"unverified -"}},
+		{name: "a relative path with colon", repo: "dir/a:b.git", want: []string{"unverified -"}},
 		{name: "an ftp URL", repo: "ftp://example.invalid/o/r.git", want: []string{"unverified -"}},
 		{name: "an s3:// remote", repo: "s3://bucket/o/r.git", want: []string{"unverified -"}},
 		{name: "a remote helper", repo: "codecommit::us-east-1://r", want: []string{"unverified -"}},
@@ -445,12 +446,13 @@ func TestGitCheckoutRecordsSubmoduleCredentials(t *testing.T) {
 			sourcesFromCacheGit(t, super, "add", "-A")
 			sourcesFromCacheGit(t, super, "commit", "-q", "-m", "super")
 			commit := sourcesFromCacheGit(t, super, "rev-parse", "HEAD")
+			superURL := credentialsGitServer(t, super, false).String()
 
 			stash := t.TempDir()
 			environ := credentialsHome(t, "[credential]\n\thelper = \"!f() { test \\\"$1\\\" = get && echo username=u && echo password="+credentialsTestSecret+"; }; f\"\n")
 			environ["MELANGE_SOURCE_STASH"] = stash
 			out, err := credentialsRun(t, "git-checkout", t.TempDir(), map[string]string{
-				"repository": super, "destination": filepath.Join(t.TempDir(), "out"), "branch": "main",
+				"repository": superURL, "destination": filepath.Join(t.TempDir(), "out"), "branch": "main",
 				"expected-commit": commit, "max-retries": "0", "recurse-submodules": "true",
 				"submodule-jobs": cmp.Or(tt.jobs, "1"),
 			}, environ)
@@ -801,7 +803,7 @@ func TestGitCheckoutEmptyTraceIsUnverified(t *testing.T) {
 		{name: "GIT_CURL_VERBOSE with a credential helper", repo: private.String(), gitconfig: helper, verbose: true, want: []string{"authorization " + host}},
 		{name: "GIT_CURL_VERBOSE on a public clone", repo: public.String(), verbose: true},
 		{name: "no trace of an http clone", repo: public.String(), untraced: true, want: []string{"unverified -"}},
-		{name: "no trace of a local clone", repo: repo, untraced: true},
+		{name: "no trace of a local clone", repo: repo, untraced: true, want: []string{"unverified -"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1003,7 +1005,7 @@ func TestGitCheckoutRecordsProxyCredentials(t *testing.T) {
 	}
 }
 
-// Transports other than http(s), git://, file:// and local paths, and
+// Transports other than http(s) and git://, and
 // git-lfs, which downloads with a client of its own, are not seen by the
 // trace or the URL checks, so a checkout through them, a submodule's
 // included, is "unverified -".
@@ -1040,6 +1042,8 @@ func TestGitCheckoutRecordsUnseenTransports(t *testing.T) {
 	}
 	extSuper, extSuperCommit := withSubmodule(plain, "ext::git %s "+plain)
 	lfsSuper, lfsSuperCommit := withSubmodule(lfs, lfsURL)
+	extSuperURL := credentialsGitServer(t, extSuper, false).String()
+	lfsSuperURL := credentialsGitServer(t, lfsSuper, false).String()
 
 	for _, tt := range []struct {
 		name, repo, commit, gitconfig string
@@ -1047,9 +1051,9 @@ func TestGitCheckoutRecordsUnseenTransports(t *testing.T) {
 		want                          []string
 	}{
 		{name: "a remote helper (ext::)", repo: "ext::git %s " + plain, commit: plainCommit, gitconfig: ext, want: []string{"unverified -"}},
-		{name: "a submodule through a remote helper", repo: extSuper, commit: extSuperCommit, gitconfig: ext, recurse: true, want: []string{"unverified -"}},
+		{name: "a submodule through a remote helper", repo: extSuperURL, commit: extSuperCommit, gitconfig: ext, recurse: true, want: []string{"unverified -"}},
 		{name: "git-lfs content", repo: lfsURL, commit: lfsCommit, gitconfig: lfsFilter, want: []string{"unverified -"}},
-		{name: "git-lfs content in a submodule", repo: lfsSuper, commit: lfsSuperCommit, gitconfig: lfsFilter, recurse: true, want: []string{"unverified -"}},
+		{name: "git-lfs content in a submodule", repo: lfsSuperURL, commit: lfsSuperCommit, gitconfig: lfsFilter, recurse: true, want: []string{"unverified -"}},
 		{name: "git-lfs configured, no lfs content", repo: plainURL, commit: plainCommit, gitconfig: lfsFilter},
 		{name: "lfs attributes, git-lfs not configured", repo: lfsURL, commit: lfsCommit},
 	} {

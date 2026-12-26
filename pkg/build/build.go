@@ -582,6 +582,13 @@ func (b *Build) populateWorkspace(ctx context.Context, src fs.FS) error {
 			return err
 		}
 
+		// Other runs in the working directory write to the QEMU runner's cache while this
+		// walk reads, and the build has no use for it. Skip it before reading its entries.
+		if d.IsDir() && container.IsQEMUCacheDir(filepath.Join(b.SourceDir, path)) {
+			log.Debugf("  skipping the QEMU runner's cache %s", path)
+			return fs.SkipDir
+		}
+
 		fi, err := d.Info()
 		if err != nil {
 			return err

@@ -2401,12 +2401,13 @@ func generateCpioWith(ctx context.Context, cfg *Config,
 	 */
 	microvmCfg := DefaultMicrovmConfig()
 	microvmCfg.AdditionalPackages = getAdditionalPackages(ctx)
-	path := filepath.Join("kernel", cfg.Arch.ToAPK(), "melange-cpio",
+	path := filepath.Join(qemuCacheDir(cfg.Arch.ToAPK()),
 		fmt.Sprintf("melange-guest%s.initramfs.v2", getPackageCacheSuffix(microvmCfg.AdditionalPackages)))
 
-	return injectRuntimeData(ctx, cfg, modulesDir, func(guest *os.File) error {
-		cacheErr := loadInitramfs(path, guest)
-		if cacheErr == nil {
+	var cacheErr error
+	built := int64(-1) // the length of a new base initramfs at the start of the guest image
+	guestPath, err := injectRuntimeData(ctx, cfg, modulesDir, func(guest *os.File) error {
+		if cacheErr = loadInitramfs(path, guest); cacheErr == nil {
 			return nil
 		}
 		clog.FromContext(ctx).Infof("qemu: not using cached base initramfs %s: %v", path, cacheErr)
@@ -2420,15 +2421,57 @@ func generateCpioWith(ctx context.Context, cfg *Config,
 		if err := build(ctx, cfg.Arch, microvmCfg, guest); err != nil {
 			return fmt.Errorf("building base initramfs: %w", err)
 		}
-		// Never replace a file that this user cannot read: others may be using it.
-		if !errors.Is(cacheErr, fs.ErrPermission) {
-			cacheErr = storeInitramfs(path, guest, store)
+		info, err := guest.Stat()
+		if err != nil {
+			return err
 		}
-		if cacheErr != nil {
-			clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", cacheErr)
-		}
+		built = info.Size()
 		return nil
 	})
+	if err != nil || built < 0 {
+		return guestPath, err
+	}
+	// Copy the new base to the cache only now that the guest image is whole: the cache is
+	// optional, and its copy must not take the room that the runtime records need.
+	// Never replace a file that this user cannot read: others may be using it.
+	if !errors.Is(cacheErr, fs.ErrPermission) {
+		cacheErr = storeInitramfs(ctx, path, guestPath, built, store)
+	}
+	if cacheErr != nil {
+		clog.FromContext(ctx).Warnf("qemu: could not cache base initramfs: %v", cacheErr)
+	}
+	return guestPath, nil
+}
+
+// qemuCacheDir is the directory, relative to the working directory, in which the QEMU
+// runner keeps the base initramfs for arch.
+func qemuCacheDir(arch string) string { return filepath.Join("kernel", arch, "melange-cpio") }
+
+// IsQEMUCacheDir reports whether dir is one in which the QEMU runner keeps a base
+// initramfs, for any architecture. Other runs in the same working directory write to it
+// at any time, so a build does not copy it into its workspace.
+func IsQEMUCacheDir(dir string) bool {
+	wd, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	// Compare real paths, so that a source directory reached by a symlink still matches.
+	if real, err := filepath.EvalSymlinks(wd); err == nil {
+		wd = real
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
+	rel, err := filepath.Rel(wd, abs)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	return len(parts) == 3 && parts[0] == "kernel" && parts[2] == "melange-cpio"
 }
 
 // initramfsHeader returns the first line of a cache file. The archive follows it.
@@ -2477,12 +2520,14 @@ func loadInitramfs(path string, out io.Writer) error {
 	return nil
 }
 
-// storeInitramfs replaces the cache file with the archive in guest, in one step.
-func storeInitramfs(path string, guest *os.File, store func(io.Writer, io.Reader) (int64, error)) error {
-	info, err := guest.Stat()
+// storeInitramfs replaces the cache file, in one step, with the first size bytes of the
+// guest image at guestPath, which are the base initramfs.
+func storeInitramfs(ctx context.Context, path, guestPath string, size int64, store func(io.Writer, io.Reader) (int64, error)) error {
+	guest, err := os.Open(guestPath) // #nosec G304 - the guest image that this run wrote
 	if err != nil {
 		return err
 	}
+	defer guest.Close()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -2498,7 +2543,7 @@ func storeInitramfs(path string, guest *os.File, store func(io.Writer, io.Reader
 	if _, err := f.WriteString(initramfsHeader(h)); err != nil { // makes room for the real one
 		return err
 	}
-	if _, err := store(io.MultiWriter(f, h), io.NewSectionReader(guest, 0, info.Size())); err != nil {
+	if _, err := store(io.MultiWriter(f, h), io.NewSectionReader(guest, 0, size)); err != nil {
 		return err
 	}
 	if _, err := f.WriteAt([]byte(initramfsHeader(h)), 0); err != nil {
@@ -2507,16 +2552,73 @@ func storeInitramfs(path string, guest *os.File, store func(io.Writer, io.Reader
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return err
 	}
+	return publishInitramfs(ctx, f.Name(), path)
+}
 
-	// Look again for a file that this user cannot read. One that appears between here
-	// and the rename is replaced.
-	old, err := openInitramfs(path)
-	if err == nil {
-		old.Close()
-	} else if errors.Is(err, fs.ErrPermission) {
+// publishInitramfsWindow runs between the last look at the cache file and the rename.
+// Tests use it.
+var publishInitramfsWindow = func() {}
+
+// publishInitramfsLockWait bounds the wait for another run's turn: the cache is optional.
+var publishInitramfsLockWait = 30 * time.Second
+
+// publishInitramfs renames the new cache file tmp to path. Runs in one working directory
+// take turns by a lock on the cache directory, so that the file at path cannot change
+// between the last look at it and the rename. It never replaces a file that this user
+// cannot read, or one that others can read and this new one would not let them. Modes
+// are compared, not groups: a file of the same mode and another group is replaced.
+func publishInitramfs(ctx context.Context, tmp, path string) error {
+	dir, err := os.Open(filepath.Dir(path)) // #nosec G304 - path is internally computed
+	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	defer dir.Close()   // also releases the lock
+	fd := int(dir.Fd()) // #nosec G115 - a file descriptor fits in an int
+	for deadline := time.Now().Add(publishInitramfsLockWait); ; {
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOLCK) || errors.Is(err, syscall.EOPNOTSUPP) {
+			// NFS, CIFS and some FUSE file systems cannot lock a directory: publish as
+			// before, without taking turns.
+			clog.FromContext(ctx).Debugf("qemu: cannot lock %s, publishing without it: %v", dir.Name(), err)
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return fmt.Errorf("locking %s: %w", dir.Name(), err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("another run held the lock on %s for %v", dir.Name(), publishInitramfsLockWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	newInfo, err := os.Stat(tmp)
+	if err != nil {
+		return err
+	}
+	old, err := openInitramfs(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return err
+	default:
+		oldInfo, err := old.Stat()
+		old.Close()
+		if err != nil {
+			return err
+		}
+		if narrower := oldInfo.Mode().Perm() &^ newInfo.Mode().Perm(); narrower != 0 {
+			return fmt.Errorf("not replacing %s, which others can read: this run's umask would make the new file %v", path, newInfo.Mode().Perm())
+		}
+	}
+	publishInitramfsWindow()
+	return os.Rename(tmp, path)
 }
 
 // MicrovmConfig configures how the microvm initramfs is built.
@@ -2807,6 +2909,7 @@ func getPackageCacheSuffix(packages []string) string {
 // This allows us to use cached base initramfs while injecting fresh keys and latest modules
 // each time. fill writes the base initramfs to the new file.
 // The file exists only briefly until QEMU reads it into memory, at which point it should be deleted.
+// When the cache gets a new base, the file stays while its first part is copied there.
 func injectRuntimeData(ctx context.Context, cfg *Config, modulesDir string, fill func(guest *os.File) error) (string, error) {
 	if cfg.VMHostKeySigner == nil || cfg.VMHostKeyPrivateKeyBytes == nil {
 		return "", fmt.Errorf("VM host key not generated")

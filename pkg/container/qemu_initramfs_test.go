@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -190,6 +191,8 @@ func TestGenerateCpioCache(t *testing.T) {
 	header := whole[:len(whole)-len(good)]
 	badRecord := slices.Clone(whole)
 	copy(badRecord[len(header):], "damaged")
+	// Longer than good, so that a rebuild over what the load copied leaves a tail of it.
+	longer := testArchive(t, "l", "usr/bin/a", "usr/bin/b", "usr/bin/c", "usr/bin/d", "usr/bin/e", "usr/bin/f")
 
 	for _, tt := range []struct {
 		name       string
@@ -208,6 +211,7 @@ func TestGenerateCpioCache(t *testing.T) {
 		{name: "other archive", file: slices.Concat(header, other), wantBuilds: 1},
 		{name: "no digest", file: good, wantBuilds: 1},
 		{name: "damaged record", file: badRecord, wantBuilds: 1},
+		{name: "longer archive with another digest", file: slices.Concat(header, longer), wantBuilds: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			it := newInitramfsTest(t)
@@ -317,6 +321,109 @@ func TestGenerateCpioCacheFull(t *testing.T) {
 	checkGuest(t, it.cfg, guest, good)
 	it.wantBuilds(t, 1)
 	it.wantWarning(t, syscall.ENOSPC.Error())
+	it.wantCache(t, cached(old))
+}
+
+// The guest image is written whole before the cache gets its copy, so a disk with room
+// for the guest but not for both costs the cache, not the run.
+func TestGenerateCpioCacheAfterGuest(t *testing.T) {
+	good, old := testArchive(t, "g", "usr/bin/a"), testArchive(t, "o", "usr/bin/a")
+	it := newInitramfsTest(t)
+	it.put(t, cached(old), true)
+	guest, err := generateCpioWith(it.context(t), it.cfg, it.builder(good, nothing), func(w io.Writer, r io.Reader) (int64, error) {
+		images, err := filepath.Glob(filepath.Join(it.tmp, "melange-initramfs-*.cpio"))
+		if err != nil || len(images) != 1 {
+			t.Fatalf("TMPDIR has %v (%v), want the guest image", images, err)
+		}
+		image, err := os.ReadFile(images[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := bytes.Count(image, []byte("TRAILER!!!")); n != 2 {
+			t.Errorf("the guest image has %d trailers when the cache is written, want 2: the base's and its own", n)
+		}
+		return 0, syscall.ENOSPC
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGuest(t, it.cfg, guest, good)
+	it.wantWarning(t, syscall.ENOSPC.Error())
+	it.wantCache(t, cached(old))
+}
+
+// Runs take turns between the last look at the cache file and the rename: another run's
+// file cannot appear in between and be replaced.
+func TestGenerateCpioPublishTurns(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o022)) // the new file is wider than the other run's
+	good := testArchive(t, "g", "usr/bin/a")
+	it := newInitramfsTest(t)
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, cached(testArchive(t, "o", "usr/bin/a")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	var early []error // the other run's answer, if it came in the window
+	publishInitramfsWindow = func() {
+		publishInitramfsWindow = func() {}
+		go func() { done <- publishInitramfs(t.Context(), other, it.path) }()
+		select {
+		case err := <-done:
+			early = append(early, err)
+			t.Errorf("another run published between the last look and the rename: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if _, err := os.Lstat(it.path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the cache file appeared between the last look and the rename: %v", err)
+		}
+	}
+	t.Cleanup(func() { publishInitramfsWindow = func() {} })
+	it.run(t, good, good, nothing)
+	if early != nil {
+		return
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "others can read") {
+		t.Errorf("the other run's publish = %v, want a refusal to narrow access", err)
+	}
+	it.wantCache(t, cached(good))
+}
+
+// Another run that holds the lock too long costs the cache, not the run.
+func TestGenerateCpioLockHeld(t *testing.T) {
+	good := testArchive(t, "g", "usr/bin/a")
+	it := newInitramfsTest(t)
+	if err := os.MkdirAll(filepath.Dir(it.path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(filepath.Dir(it.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer func(wait time.Duration) { publishInitramfsLockWait = wait }(publishInitramfsLockWait)
+	publishInitramfsLockWait = 200 * time.Millisecond
+	it.run(t, good, good, nothing)
+	it.wantWarning(t, "held the lock")
+	if _, err := os.Stat(it.path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the cache file was written while another run held the lock: %v", err)
+	}
+}
+
+// A run whose umask is narrower than the cache file's mode leaves the file to the others.
+func TestGenerateCpioRefreshNarrower(t *testing.T) {
+	good, old := testArchive(t, "g", "usr/bin/a"), testArchive(t, "o", "usr/bin/a")
+	it := newInitramfsTest(t)
+	it.put(t, cached(old), true)
+	if err := os.Chmod(it.path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Umask(syscall.Umask(0o077))
+	it.run(t, good, good, nothing)
+	it.wantBuilds(t, 1)
+	it.wantWarning(t, "others can read")
 	it.wantCache(t, cached(old))
 }
 

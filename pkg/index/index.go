@@ -197,6 +197,10 @@ func (idx *Index) UpdateIndex(ctx context.Context) error {
 	}
 
 	for _, pkg := range packages {
+		if pkg == nil {
+			continue // skipped above for its architecture
+		}
+
 		found := false
 
 		for i, p := range idx.Index.Packages {

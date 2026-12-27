@@ -149,3 +149,28 @@ func TestMergeIndex(t *testing.T) {
 		t.Errorf("UpdateIndex(): (-want, +got):\n%s", diff)
 	}
 }
+
+func TestGenerateIndexSkipsUnexpectedArch(t *testing.T) {
+	ctx := slogtest.Context(t)
+	indexFile := filepath.Join(t.TempDir(), "APKINDEX.tar.gz")
+
+	idx, err := New(WithIndexFile(indexFile), WithExpectedArch("x86_64"), WithPackageFiles([]string{
+		filepath.Join("..", "sca", "testdata", "bash-doc-5.2.37-r2.apk"),
+		filepath.Join("..", "sca", "testdata", "libcap-2.69-r0.apk"), // aarch64
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := idx.GenerateIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	got := make([]string, 0, len(idx.Index.Packages))
+	for _, pkg := range idx.Index.Packages {
+		got = append(got, pkg.Name)
+	}
+	if diff := cmp.Diff([]string{"bash-doc"}, got); diff != "" {
+		t.Errorf("GenerateIndex(): (-want, +got):\n%s", diff)
+	}
+}

@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto"
 	"fmt"
 	"io"
 	"os"
@@ -26,7 +25,6 @@ import (
 	"time"
 
 	"chainguard.dev/apko/pkg/apk/expandapk"
-	"chainguard.dev/apko/pkg/apk/signature"
 )
 
 // APK() signs an APK file with the provided key. The existing APK file is
@@ -155,20 +153,28 @@ func EmitSignature(signer ApkSigner, controlData []byte, sde time.Time) ([]byte,
 	return sigbuf.Bytes(), nil
 }
 
-// Key base signature (normal) uses a SHA-256 hash on the control digest.
+// KeyApkSigner signs with the PEM private key in KeyFile. An RSA key gives a
+// ".SIGN.RSA256" signature over the SHA-256 digest of the control section;
+// an ML-DSA key in PKCS #8 form gives a ".SIGN.ML-DSA-44", "-65" or "-87"
+// signature over the control section itself.
 type KeyApkSigner struct {
 	KeyFile       string
 	KeyPassphrase string
 }
 
 func (s KeyApkSigner) Sign(control []byte) ([]byte, error) {
-	controlDigest, err := HashData(control, crypto.SHA256)
+	key, err := loadSigningKey(s.KeyFile, s.KeyPassphrase)
 	if err != nil {
 		return nil, err
 	}
-	return signature.RSASignDigest(controlDigest, crypto.SHA256, s.KeyFile, s.KeyPassphrase)
+	return key.sign(control)
 }
 
 func (s KeyApkSigner) SignatureName() string {
-	return fmt.Sprintf(".SIGN.RSA256.%s.pub", filepath.Base(s.KeyFile))
+	key, err := loadSigningKey(s.KeyFile, s.KeyPassphrase)
+	if err != nil {
+		// Sign reports the error; keep the name the RSA signer always used.
+		return fmt.Sprintf(".SIGN.%s.%s.pub", AlgorithmRSA256, filepath.Base(s.KeyFile))
+	}
+	return key.signatureName()
 }

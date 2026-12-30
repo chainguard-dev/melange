@@ -16,6 +16,7 @@ package cli
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -43,27 +44,122 @@ func (kc *KeygenContext) GenerateKeypair() (*rsa.PrivateKey, *rsa.PublicKey, err
 	return privateKey, publicKey, nil
 }
 
+// Key types that KeygenTypeCmd can generate.
+const (
+	KeyTypeRSA      = "rsa"
+	KeyTypeMLDSA44  = "ml-dsa-44"
+	KeyTypeMLDSA65  = "ml-dsa-65"
+	KeyTypeMLDSA87  = "ml-dsa-87"
+	defaultKeyName  = "melange.rsa"
+	defaultRSABits  = 4096
+	privateKeyPerms = 0o600
+)
+
+var mldsaKeyTypes = map[string]func() mldsa.Parameters{
+	KeyTypeMLDSA44: mldsa.MLDSA44,
+	KeyTypeMLDSA65: mldsa.MLDSA65,
+	KeyTypeMLDSA87: mldsa.MLDSA87,
+}
+
 func keygen() *cobra.Command {
 	var keySize int
+	var keyType string
 	cmd := &cobra.Command{
-		Use:     "keygen",
-		Short:   "Generate a key for package signing",
-		Long:    `Generate a key for package signing.`,
-		Example: `  melange keygen [key.rsa]`,
-		Args:    cobra.MaximumNArgs(1),
+		Use:   "keygen",
+		Short: "Generate a key for package signing",
+		Long: `Generate a key for package signing.
+
+The default is a 4096-bit RSA key, which signs packages and indexes with a
+.SIGN.RSA256 signature. --type ml-dsa-44, ml-dsa-65 or ml-dsa-87 generates an
+ML-DSA (FIPS 204) key instead, written as PKCS #8, which signs with a
+.SIGN.ML-DSA-44, .SIGN.ML-DSA-65 or .SIGN.ML-DSA-87 signature.`,
+		Example: `  melange keygen [key.rsa]
+  melange keygen --type ml-dsa-65 [key.ml-dsa-65]`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := "melange.rsa"
+			if keyType != KeyTypeRSA && cmd.Flags().Changed("key-size") {
+				return fmt.Errorf("--key-size applies only to --type %s", KeyTypeRSA)
+			}
+			name := defaultKeyName
+			if keyType != KeyTypeRSA {
+				name = "melange." + keyType
+			}
 			if len(args) > 0 {
 				name = args[0]
 			}
-			return KeygenCmd(cmd.Context(), name, keySize)
+			return KeygenTypeCmd(cmd.Context(), name, keyType, keySize)
 		},
 	}
-	cmd.Flags().IntVar(&keySize, "key-size", 4096, "the size of the prime to calculate (in bits)")
+	cmd.Flags().IntVar(&keySize, "key-size", defaultRSABits, "the size of the prime to calculate (in bits), for RSA keys")
+	cmd.Flags().StringVar(&keyType, "type", KeyTypeRSA, "the type of key to generate: rsa, ml-dsa-44, ml-dsa-65 or ml-dsa-87")
 	return cmd
 }
 
+// KeygenCmd generates an RSA key pair of bitSize bits.
 func KeygenCmd(ctx context.Context, keyName string, bitSize int) error {
+	return KeygenTypeCmd(ctx, keyName, KeyTypeRSA, bitSize)
+}
+
+// KeygenTypeCmd generates a key pair of keyType, one of KeyTypeRSA,
+// KeyTypeMLDSA44, KeyTypeMLDSA65 or KeyTypeMLDSA87, writing the private key
+// to keyName and the public key to keyName.pub. bitSize applies to RSA only.
+func KeygenTypeCmd(ctx context.Context, keyName, keyType string, bitSize int) error {
+	if keyType == KeyTypeRSA {
+		return keygenRSA(ctx, keyName, bitSize)
+	}
+	params, ok := mldsaKeyTypes[keyType]
+	if !ok {
+		return fmt.Errorf("unknown key type %q: want %s, %s, %s or %s", keyType, KeyTypeRSA, KeyTypeMLDSA44, KeyTypeMLDSA65, KeyTypeMLDSA87)
+	}
+	return keygenMLDSA(ctx, keyName, params())
+}
+
+func keygenMLDSA(ctx context.Context, keyName string, params mldsa.Parameters) error {
+	log := clog.FromContext(ctx)
+
+	log.Infof("generating %s keypair", params)
+
+	privkey, err := mldsa.GenerateKey(params)
+	if err != nil {
+		return fmt.Errorf("unable to generate %s private key: %w", params, err)
+	}
+
+	privateKeyData, err := x509.MarshalPKCS8PrivateKey(privkey)
+	if err != nil {
+		return fmt.Errorf("unable to encode %s private key: %w", params, err)
+	}
+	publicKeyData, err := x509.MarshalPKIXPublicKey(privkey.PublicKey())
+	if err != nil {
+		return fmt.Errorf("unable to encode %s public key: %w", params, err)
+	}
+
+	if err := writePEM(keyName, privateKeyPerms, &pem.Block{Type: "PRIVATE KEY", Bytes: privateKeyData}); err != nil {
+		return fmt.Errorf("unable to write private key: %w", err)
+	}
+	log.Infof("wrote private key to %s", keyName)
+
+	pubName := keyName + ".pub"
+	if err := writePEM(pubName, 0o644, &pem.Block{Type: "PUBLIC KEY", Bytes: publicKeyData}); err != nil {
+		return fmt.Errorf("unable to write public key: %w", err)
+	}
+	log.Infof("wrote public key to %s", pubName)
+
+	return nil
+}
+
+func writePEM(name string, perm os.FileMode, block *pem.Block) error {
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm) // #nosec G304 - User-specified key file
+	if err != nil {
+		return err
+	}
+	if err := pem.Encode(f, block); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func keygenRSA(ctx context.Context, keyName string, bitSize int) error {
 	log := clog.FromContext(ctx)
 
 	if bitSize < 2048 {

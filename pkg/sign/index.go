@@ -23,14 +23,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/chainguard-dev/clog"
 	"github.com/klauspost/compress/gzip"
 	"github.com/psanford/memfs"
-
-	"chainguard.dev/apko/pkg/apk/signature"
 
 	"chainguard.dev/melange/pkg/tarball"
 )
@@ -53,20 +50,20 @@ func SignIndex(ctx context.Context, signingKey string, indexFile string) error {
 		return fmt.Errorf("unable to read index for signing: %w", err)
 	}
 
-	sigFS := memfs.New()
-	indexDigest, err := HashData(indexData, crypto.SHA256)
+	key, err := loadSigningKey(signingKey, "")
 	if err != nil {
-		return err
+		return fmt.Errorf("unable to load signing key: %w", err)
 	}
 
-	sigData, err := signature.RSASignDigest(indexDigest, crypto.SHA256, signingKey, "")
+	sigData, err := key.sign(indexData)
 	if err != nil {
 		return fmt.Errorf("unable to sign index: %w", err)
 	}
 
-	log.Infof("appending signature RSA256 to index %s", indexFile)
+	log.Infof("appending signature %s to index %s", key.algorithm(), indexFile)
 
-	if err := sigFS.WriteFile(fmt.Sprintf(".SIGN.RSA256.%s.pub", filepath.Base(signingKey)), sigData, 0o644); err != nil {
+	sigFS := memfs.New()
+	if err := sigFS.WriteFile(key.signatureName(), sigData, 0o644); err != nil {
 		return fmt.Errorf("unable to append signature: %w", err)
 	}
 
@@ -130,7 +127,7 @@ func indexIsAlreadySigned(indexFile string) (bool, error) {
 			return false, fmt.Errorf("cannot read tar index %s: %w", indexFile, err)
 		}
 
-		if strings.HasPrefix(hdr.Name, ".SIGN.RSA") {
+		if strings.HasPrefix(hdr.Name, ".SIGN.") {
 			return true, nil
 		}
 	}

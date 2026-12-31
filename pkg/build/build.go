@@ -613,6 +613,56 @@ type linterTarget struct {
 	disabled []string // checks that are downgraded from required -> warn
 }
 
+// applyCapabilities sets the xattr for each `setcap` entry in the package and
+// its subpackages. For example:
+//
+//	setcap:
+//	  - path: /usr/bin/scary
+//	    add:
+//	      cap_sys_admin: "+ep"
+func (b *Build) applyCapabilities(ctx context.Context, pr *pipelineRunner) error {
+	pkg := b.Configuration.Package
+	if err := b.setCapabilities(ctx, pr, pkg.Name, pkg.SetCap); err != nil {
+		return err
+	}
+	for _, sp := range b.Configuration.Subpackages {
+		if err := b.setCapabilities(ctx, pr, sp.Name, sp.SetCap); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Build) setCapabilities(ctx context.Context, pr *pipelineRunner, pkgName string, setcap []config.Capability) error {
+	log := clog.FromContext(ctx)
+
+	caps, err := config.ParseCapabilities(setcap)
+	if err != nil {
+		log.Warnf("failed to collect encoded capabilities for %v: %v", setcap, err)
+	}
+
+	for path, cap := range caps {
+		enc := config.EncodeCapability(cap.Effective, cap.Permitted, cap.Inheritable)
+		fullPath := filepath.Join(melangeOutputDirName, pkgName, path)
+		if b.Runner.Name() == container.QemuName {
+			fullPath := filepath.Join(WorkDir, melangeOutputDirName, pkgName, path)
+			hex := fmt.Sprintf("0x%s", hex.EncodeToString(enc))
+			// Quote path to prevent shell injection (GHSA-vqqr-rmpc-hhg2)
+			// Using go-shellquote library for robust shell escaping
+			safePath := quoteShellArg(fullPath)
+			cmd := []string{"/bin/sh", "-c", fmt.Sprintf("setfattr -n security.capability -v %s %s", hex, safePath)}
+			if err := b.Runner.Run(ctx, pr.config, map[string]string{}, cmd...); err != nil {
+				return fmt.Errorf("failed to set capabilities within VM on %s: %w", path, err)
+			}
+		} else {
+			if err := b.WorkspaceDirFS.SetXattr(fullPath, "security.capability", enc); err != nil {
+				log.Warnf("failed to set capabilities on %s: %v", path, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (b *Build) BuildPackage(ctx context.Context) error {
 	log := clog.FromContext(ctx)
 	ctx, span := otel.Tracer("melange").Start(ctx, "BuildPackage")
@@ -800,35 +850,8 @@ func (b *Build) BuildPackage(ctx context.Context) error {
 		}
 	}
 
-	// For each `setcap` entry in the package/sub-package, pull out the capability and data and set the xattr
-	// For example:
-	// setcap:
-	//   - path: /usr/bin/scary
-	//     add:
-	//       cap_sys_admin: "+ep"
-	caps, err := config.ParseCapabilities(b.Configuration.Package.SetCap)
-	if err != nil {
-		log.Warnf("failed to collect encoded capabilities for %v: %v", b.Configuration.Package.SetCap, err)
-	}
-
-	for path, cap := range caps {
-		enc := config.EncodeCapability(cap.Effective, cap.Permitted, cap.Inheritable)
-		fullPath := filepath.Join(melangeOutputDirName, pkg.Name, path)
-		if b.Runner.Name() == container.QemuName {
-			fullPath := filepath.Join(WorkDir, melangeOutputDirName, pkg.Name, path)
-			hex := fmt.Sprintf("0x%s", hex.EncodeToString(enc))
-			// Quote path to prevent shell injection (GHSA-vqqr-rmpc-hhg2)
-			// Using go-shellquote library for robust shell escaping
-			safePath := quoteShellArg(fullPath)
-			cmd := []string{"/bin/sh", "-c", fmt.Sprintf("setfattr -n security.capability -v %s %s", hex, safePath)}
-			if err := b.Runner.Run(ctx, pr.config, map[string]string{}, cmd...); err != nil {
-				return fmt.Errorf("failed to set capabilities within VM on %s: %w", path, err)
-			}
-		} else {
-			if err := b.WorkspaceDirFS.SetXattr(fullPath, "security.capability", enc); err != nil {
-				log.Warnf("failed to set capabilities on %s: %v", path, err)
-			}
-		}
+	if err := b.applyCapabilities(ctx, pr); err != nil {
+		return err
 	}
 
 	if err := b.retrieveWorkspace(ctx, b.WorkspaceDirFS); err != nil {

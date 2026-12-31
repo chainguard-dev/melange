@@ -132,7 +132,7 @@ jobs:
             ftp.de.debian.org:80
             ftp.fu-berlin.de:443
             ghcr.io:443
-            git.dpkg.org:443
+            salsa.debian.org:443
             github.com:443
             go.dev:443
             index.crates.io:443

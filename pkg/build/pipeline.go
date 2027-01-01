@@ -233,12 +233,19 @@ func (r *pipelineRunner) runPipeline(ctx context.Context, pipeline *config.Pipel
 	}
 
 	// Pipelines can have their own environment variables, which override the global ones.
-	envOverride := map[string]string{
-		// NOTE: This does not currently override PATH in the qemu runner, that's set at openssh build time
-		"PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin",
-	}
-
+	envOverride := map[string]string{}
 	maps.Copy(envOverride, pipeline.Environment)
+	if _, ok := envOverride["PATH"]; !ok {
+		// A PATH set in environment.environment (carried in the container
+		// config) wins over the default; only fall back to the default when
+		// neither the pipeline nor the global environment sets one.
+		// NOTE: This does not currently override PATH in the qemu runner, that's set at openssh build time
+		if path, ok := r.config.Environment["PATH"]; ok {
+			envOverride["PATH"] = path
+		} else {
+			envOverride["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin"
+		}
+	}
 	strict := inStrict || strictStep(r.strictSources, pipeline.Uses) != ""
 	if strict {
 		envOverride[sourceRestoreEnv] = "1"

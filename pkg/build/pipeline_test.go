@@ -15,6 +15,7 @@
 package build
 
 import (
+	"context"
 	"maps"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"chainguard.dev/melange/pkg/config"
+	"chainguard.dev/melange/pkg/container"
 	"chainguard.dev/melange/pkg/util"
 
 	"github.com/chainguard-dev/clog/slogtest"
@@ -398,6 +400,42 @@ func Test_validateWith(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+type envCapturingRunner struct {
+	container.Runner
+	env map[string]string
+}
+
+func (r *envCapturingRunner) Run(_ context.Context, _ *container.Config, envOverride map[string]string, _ ...string) error {
+	r.env = envOverride
+	return nil
+}
+
+func Test_runPipelineHonoursGlobalPATH(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		global   map[string]string
+		pipeline map[string]string
+		want     string
+	}{
+		{name: "global PATH is honoured", global: map[string]string{"PATH": "/usr/bin"}, want: "/usr/bin"},
+		{name: "pipeline PATH wins over global", global: map[string]string{"PATH": "/usr/bin"}, pipeline: map[string]string{"PATH": "/opt/bin"}, want: "/opt/bin"},
+		{name: "default PATH when unset", want: "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &envCapturingRunner{}
+			r := &pipelineRunner{
+				config: &container.Config{Environment: tt.global},
+				runner: runner,
+			}
+			pipeline := &config.Pipeline{Runs: "true", Environment: tt.pipeline}
+			ran, err := r.runPipeline(context.Background(), pipeline, false)
+			require.NoError(t, err)
+			require.True(t, ran)
+			require.Equal(t, tt.want, runner.env["PATH"])
 		})
 	}
 }

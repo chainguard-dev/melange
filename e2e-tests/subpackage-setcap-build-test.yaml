@@ -1,0 +1,45 @@
+# test that setcap is applied to the files of the package and its subpackages
+package:
+  name: subpackage-setcap-build-test
+  description: Test that setcap reaches subpackages
+  version: 0.1.0
+  epoch: 0
+  setcap:
+    - path: /usr/bin/main-tool
+      add:
+        cap_net_raw: "+ep"
+      reason: test capability on the main package
+
+environment:
+  contents:
+    packages:
+      - attr # the qemu runner sets capabilities with setfattr
+      - busybox
+
+pipeline:
+  - runs: |
+      mkdir -p ${{targets.contextdir}}/usr/bin
+      echo main > ${{targets.contextdir}}/usr/bin/main-tool
+
+subpackages:
+  - name: subpackage-setcap-build-test-sub
+    setcap:
+      - path: /usr/bin/sub-tool
+        add:
+          cap_net_admin: "+ep"
+        reason: test capability on a subpackage
+    pipeline:
+      - runs: |
+          mkdir -p ${{targets.contextdir}}/usr/bin
+          echo sub > ${{targets.contextdir}}/usr/bin/sub-tool
+    test:
+      environment:
+        contents:
+          packages:
+            - attr
+            - busybox
+            - subpackage-setcap-build-test
+      pipeline:
+        - runs: |
+            getfattr -n security.capability /usr/bin/main-tool
+            getfattr -n security.capability /usr/bin/sub-tool

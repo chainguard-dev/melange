@@ -1266,6 +1266,63 @@ func (fs *mockFS) GetXattr(path, attr string) ([]byte, error) {
 	return nil, os.ErrNotExist
 }
 
+func TestSubpackageSetCap(t *testing.T) {
+	const header = `
+package:
+  name: setcap
+  version: 0.0.1
+  epoch: 0
+  description: setcap on a subpackage
+
+subpackages:
+  - name: setcap-sub
+    setcap:
+      - path: /usr/bin/ping
+`
+	tests := []struct {
+		name    string
+		entry   string
+		wantErr string
+	}{{
+		name: "valid",
+		entry: `
+        add:
+          cap_net_raw: "+ep"
+        reason: opens raw sockets
+`,
+	}, {
+		name: "missing reason",
+		entry: `
+        add:
+          cap_net_raw: "+ep"
+`,
+		wantErr: "unjustified reason for capability",
+	}, {
+		name: "unknown capability",
+		entry: `
+        add:
+          cap_foo: "+ep"
+        reason: does not exist
+`,
+		wantErr: `invalid capability "cap_foo" for path "/usr/bin/ping"`,
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fp := filepath.Join(t.TempDir(), "melange.yaml")
+			require.NoError(t, os.WriteFile(fp, []byte(header+tt.entry), 0o644))
+
+			cfg, err := ParseConfiguration(slogtest.Context(t), fp)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, cfg.Subpackages[0].SetCap, 1)
+		})
+	}
+}
+
 func TestSetCapability(t *testing.T) {
 	type Config struct {
 		Package struct {
